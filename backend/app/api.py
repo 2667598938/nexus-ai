@@ -1,0 +1,403 @@
+"""HTTP API：项目、团队、会议室、任务、文件、审批、审计、SSE。"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from . import engine, tools
+from .agents import TEAM_TEMPLATE, ensure_team
+from .config import MAX_TOKENS_DEFAULT, WORKSPACE_DIR, decrypt_secret, encrypt_secret, mask_secret
+from .db import (
+    Agent, Approval, Artifact, AuditLog, Checkpoint, Decision, MemoryEntry, Message, Project,
+    Provider, SessionLocal, SessionRow, Task, TaskAttempt, ToolCall, UsageRecord, add_audit, get_db, new_id, now,
+)
+from .gateway import build_provider, chat_with_retry
+
+router = APIRouter(prefix="/api")
+
+
+# ---------- schemas ----------
+class ProviderIn(BaseModel):
+    name: str
+    kind: str = Field(pattern="^(openai|anthropic|gemini|mock)$")
+    base_url: str
+    api_key: str = ""
+    models: dict[str, dict[str, float]] = Field(default_factory=dict)
+    enabled: bool = True
+
+
+class ProjectIn(BaseModel):
+    name: str
+    brief: str
+    constraints: str = ""
+    budget_usd: float = 5.0
+    provider_ids: list[str] = Field(default_factory=list)
+    auto_mode: bool = True
+
+
+class SayIn(BaseModel):
+    content: str
+
+
+class DecideIn(BaseModel):
+    approved: bool
+    note: str = ""
+
+
+def _pid(project_id: str, db: Session) -> Project:
+    p = db.get(Project, project_id)
+    if not p:
+        raise HTTPException(404, "项目不存在")
+    return p
+
+
+# ---------- 模型服务商 ----------
+@router.get("/providers")
+def list_providers(db: Session = Depends(get_db)):
+    rows = db.scalars(select(Provider).order_by(Provider.created_at)).all()
+    return [{
+        "id": p.id, "name": p.name, "kind": p.kind, "base_url": p.base_url,
+        "api_key_masked": mask_secret(decrypt_secret(p.api_key_enc)),
+        "enabled": p.enabled, "models": p.models, "capabilities": p.capabilities,
+    } for p in rows]
+
+
+@router.post("/providers")
+def create_provider(body: ProviderIn, db: Session = Depends(get_db)):
+    existing = db.scalars(select(Provider).where(Provider.name == body.name)).first()
+    if existing:
+        existing.kind = body.kind
+        existing.base_url = body.base_url
+        if body.api_key:
+            existing.api_key_enc = encrypt_secret(body.api_key)
+        existing.models = body.models
+        existing.enabled = body.enabled
+        db.commit()
+        return {"id": existing.id, "updated": True}
+    p = Provider(name=body.name, kind=body.kind, base_url=body.base_url,
+                 api_key_enc=encrypt_secret(body.api_key) if body.api_key else "",
+                 models=body.models, enabled=body.enabled,
+                 capabilities={"tools": body.kind != "gemini", "vision": body.kind != "mock",
+                               "long_context": body.kind in ("openai", "anthropic", "gemini")})
+    db.add(p)
+    db.commit()
+    return {"id": p.id, "created": True}
+
+
+@router.post("/providers/{provider_id}/test")
+async def test_provider(provider_id: str, db: Session = Depends(get_db)):
+    p = db.get(Provider, provider_id)
+    if not p:
+        raise HTTPException(404, "服务商不存在")
+    model = next(iter((p.models or {}).keys()), "")
+    if not model:
+        raise HTTPException(400, "未配置模型与价格")
+    cfg = {"name": p.name, "kind": p.kind, "base_url": p.base_url,
+           "api_key": decrypt_secret(p.api_key_enc), "models": p.models}
+    try:
+        prov = build_provider(cfg)
+        res = await chat_with_retry(prov, [{"role": "user", "content": "只回复 OK 两个字符"}], model,
+                                    max_tokens=16, retries=1)
+        return {"ok": True, "reply": res.text[:60], "latency_ms": res.latency_ms, "model": model}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)[:300], "model": model}
+
+
+# ---------- 项目 ----------
+@router.post("/projects")
+def create_project(body: ProjectIn, db: Session = Depends(get_db)):
+    pids = body.provider_ids
+    if not pids:
+        pids = [p.id for p in db.scalars(select(Provider).where(Provider.enabled == True)).all()]  # noqa: E712
+    if not pids:
+        raise HTTPException(400, "没有可用的模型服务商，请先在模型管理里添加")
+    p = Project(name=body.name.strip()[:100], brief=body.brief.strip(), constraints=body.constraints.strip(),
+                budget_usd=max(0.0001, body.budget_usd), status="draft", auto_mode=body.auto_mode)
+    db.add(p)
+    db.flush()
+    agents = ensure_team(db, p, pids)
+    # 分配模型：优先 provider 中与该角色 key 匹配的模型
+    for a in agents:
+        prov = db.get(Provider, a.provider_id)
+        models = list((prov.models or {}).keys()) if prov else []
+        if not models:
+            continue
+        exact = [m for m in models if m.lower().endswith(a.key) or m.lower() == a.key]
+        a.model = exact[0] if exact else models[TEAM_TEMPLATE.index(next(s for s in TEAM_TEMPLATE if s["key"] == a.key)) % len(models)]
+    db.commit()
+    add_audit(db, p.id, "user", "project.created", f"{p.name}｜预算 ${p.budget_usd}")
+    db.commit()
+    return {"id": p.id, "agents": len(agents)}
+
+
+@router.get("/projects")
+def list_projects(db: Session = Depends(get_db)):
+    rows = db.scalars(select(Project).order_by(Project.created_at.desc())).all()
+    out = []
+    for p in rows:
+        tasks = db.scalars(select(Task).where(Task.project_id == p.id)).all()
+        done = sum(1 for t in tasks if t.status == "COMPLETED")
+        out.append({
+            "id": p.id, "name": p.name, "status": p.status, "budget_usd": p.budget_usd,
+            "spent_usd": p.spent_usd, "reserved_usd": p.reserved_usd, "auto_mode": p.auto_mode,
+            "tasks_total": len(tasks), "tasks_done": done, "created_at": p.created_at.isoformat(),
+        })
+    return out
+
+
+@router.get("/projects/{project_id}")
+def project_detail(project_id: str, db: Session = Depends(get_db)):
+    p = _pid(project_id, db)
+    agents = db.scalars(select(Agent).where(Agent.project_id == p.id)).all()
+    tasks = db.scalars(select(Task).where(Task.project_id == p.id).order_by(Task.created_at)).all()
+    msgs = db.scalars(select(Message).where(Message.project_id == p.id).order_by(Message.created_at)).all()
+    approvals = db.scalars(select(Approval).where(Approval.project_id == p.id).order_by(Approval.created_at.desc())).all()
+    decisions = db.scalars(select(Decision).where(Decision.project_id == p.id).order_by(Decision.created_at.desc())).all()
+    usage = db.scalars(select(UsageRecord).where(UsageRecord.project_id == p.id).order_by(UsageRecord.created_at.desc()).limit(50)).all()
+    sessions = db.scalars(select(SessionRow).where(SessionRow.project_id == p.id)
+                          .order_by(SessionRow.created_at)).all()
+    return {
+        "project": {"id": p.id, "name": p.name, "brief": p.brief, "constraints": p.constraints,
+                    "status": p.status, "budget_usd": p.budget_usd, "spent_usd": p.spent_usd,
+                    "reserved_usd": p.reserved_usd, "auto_mode": p.auto_mode, "emergency_stop": p.emergency_stop},
+        "agents": [{"id": a.id, "key": a.key, "name": a.name, "role": a.role, "model": a.model,
+                    "tools": a.tools, "enabled": a.enabled, "calls_used": a.calls_used, "max_calls": a.max_calls,
+                    "provider_id": a.provider_id} for a in agents],
+        "tasks": [{"id": t.id, "title": t.title, "goal": t.goal, "status": t.status, "priority": t.priority,
+                   "assignee_id": t.assignee_id, "reviewer_id": t.reviewer_id, "deps": t.deps,
+                   "acceptance": t.acceptance, "attempts": t.attempts, "max_attempts": t.max_attempts,
+                   "cost_usd": t.cost_usd, "review_note": t.review_note, "deliverable": t.deliverable} for t in tasks],
+        "messages": [{"id": m.id, "session_id": m.session_id, "sender_agent_id": m.sender_agent_id,
+                      "sender_name": m.sender_name, "msg_type": m.msg_type, "content": m.content,
+                      "model": m.model, "cost_usd": m.cost_usd, "task_id": m.task_id,
+                      "tokens": m.prompt_tokens + m.completion_tokens, "created_at": m.created_at.isoformat()} for m in msgs],
+        "approvals": [{"id": a.id, "kind": a.kind, "reason": a.reason, "impact": a.impact,
+                       "est_cost": a.est_cost, "status": a.status, "task_id": a.task_id} for a in approvals],
+        "decisions": [{"id": d.id, "code": d.code, "topic": d.topic, "rationale": d.rationale,
+                       "status": d.status, "approver": d.approver} for d in decisions],
+        "usage": [{"id": u.id, "agent_id": u.agent_id, "model": u.model, "cost_usd": u.cost_usd,
+                   "prompt_tokens": u.prompt_tokens, "completion_tokens": u.completion_tokens,
+                   "latency_ms": u.latency_ms, "ok": u.ok, "is_estimate": u.is_estimate,
+                   "created_at": u.created_at.isoformat()} for u in usage],
+    }
+
+
+@router.post("/projects/{project_id}/start")
+async def start_project(project_id: str, db: Session = Depends(get_db)):
+    p = _pid(project_id, db)
+    if p.emergency_stop:
+        raise HTTPException(409, "项目已处于紧急停止状态，请先解除")
+    if p.status == "running":
+        return {"ok": True, "already": True}
+    p.status = "running"
+    db.commit()
+    add_audit(db, p.id, "user", "project.start", "启动自动推进")
+    db.commit()
+    engine.start_run(p.id)
+    return {"ok": True}
+
+
+@router.post("/projects/{project_id}/pause")
+def pause_project(project_id: str, db: Session = Depends(get_db)):
+    p = _pid(project_id, db)
+    p.status = "paused"
+    db.commit()
+    engine.cancel_run(p.id)
+    add_audit(db, p.id, "user", "project.pause")
+    db.commit()
+    return {"ok": True, "status": p.status}
+
+
+@router.post("/projects/{project_id}/resume")
+async def resume_project(project_id: str, db: Session = Depends(get_db)):
+    p = _pid(project_id, db)
+    if p.emergency_stop:
+        raise HTTPException(409, "紧急停止未解除")
+    p.status = "running"
+    db.commit()
+    add_audit(db, p.id, "user", "project.resume")
+    db.commit()
+    engine.start_run(p.id)
+    return {"ok": True}
+
+
+@router.post("/projects/{project_id}/stop")
+def stop_project(project_id: str, db: Session = Depends(get_db)):
+    p = _pid(project_id, db)
+    p.emergency_stop = True
+    p.status = "stopped"
+    db.commit()
+    cancelled = engine.cancel_run(p.id)
+    running_tasks = db.scalars(select(Task).where(Task.project_id == p.id, Task.status == "RUNNING")).all()
+    for t in running_tasks:
+        t.status = "CANCELLED"
+    add_audit(db, p.id, "user", "project.emergency_stop",
+              f"取消运行={cancelled}；{len(running_tasks)} 个执行中任务置为 CANCELLED；"
+              f"仍在等待的模型请求无法从服务端强制中断，最多等待单次超时")
+    db.commit()
+    engine.bus.publish(p.id, {"type": "run:status", "status": "stopped"})
+    return {"ok": True, "cancelled": cancelled, "in_flight": [t.title for t in running_tasks]}
+
+
+@router.post("/projects/{project_id}/unlock")
+def unlock_project(project_id: str, db: Session = Depends(get_db)):
+    p = _pid(project_id, db)
+    p.emergency_stop = False
+    p.status = "paused"
+    db.commit()
+    add_audit(db, p.id, "user", "project.unlock")
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/projects/{project_id}/say")
+def say(project_id: str, body: SayIn, db: Session = Depends(get_db)):
+    p = _pid(project_id, db)
+    text = body.content.strip()
+    if not text:
+        raise HTTPException(400, "内容为空")
+    sess = db.scalars(select(SessionRow).where(SessionRow.project_id == p.id)
+                      .order_by(SessionRow.created_at.desc())).first()
+    sid = sess.id if sess else ""
+    m = Message(project_id=p.id, session_id=sid, sender_agent_id="user", sender_name="你",
+                msg_type="decision", content=text)
+    db.add(m)
+    db.add(MemoryEntry(project_id=p.id, scope="team", content=f"项目负责人补充约束：{text}", source="user", pinned=True))
+    db.commit()
+    engine.bus.publish(p.id, {"type": "agent:message", "agent": "你", "role": "项目负责人",
+                              "msg_type": "decision", "content": text, "model": "", "cost": 0, "tokens": 0})
+    return {"ok": True, "id": m.id}
+
+
+@router.get("/projects/{project_id}/stream")
+async def stream(project_id: str):
+    async def gen():
+        async for e in engine.bus.stream(project_id):
+            yield f"data: {json.dumps(e, ensure_ascii=False, default=str)}\n\n"
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ---------- 文件工作区 ----------
+def _root(project_id: str):
+    return tools.project_root(WORKSPACE_DIR, project_id)
+
+
+@router.get("/projects/{project_id}/files")
+def files(project_id: str, db: Session = Depends(get_db)):
+    _pid(project_id, db)
+    root = _root(project_id)
+    r = tools.list_files(root, 300)
+    return {"files": r, "git": tools.git_status(root)}
+
+
+@router.get("/projects/{project_id}/file")
+def file_content(project_id: str, path: str = Query(...), db: Session = Depends(get_db)):
+    _pid(project_id, db)
+    try:
+        return {"path": path, "content": tools.read_file(_root(project_id), path)}
+    except tools.ToolError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.get("/projects/{project_id}/artifacts")
+def artifacts(project_id: str, path: str = Query(""), db: Session = Depends(get_db)):
+    q = select(Artifact).where(Artifact.project_id == project_id)
+    if path:
+        q = q.where(Artifact.path == path)
+    rows = db.scalars(q.order_by(Artifact.created_at.desc()).limit(100)).all()
+    return [{"id": a.id, "path": a.path, "version": a.version, "size": a.size,
+             "sha256": a.sha256[:12], "created_at": a.created_at.isoformat()} for a in rows]
+
+
+# ---------- 审批 ----------
+@router.get("/approvals")
+def list_approvals(db: Session = Depends(get_db)):
+    rows = db.scalars(select(Approval).where(Approval.status == "pending").order_by(Approval.created_at.desc())).all()
+    return [{"id": a.id, "project_id": a.project_id, "kind": a.kind, "reason": a.reason,
+             "impact": a.impact, "est_cost": a.est_cost, "task_id": a.task_id} for a in rows]
+
+
+@router.post("/approvals/{approval_id}/decide")
+async def decide(approval_id: str, body: DecideIn, db: Session = Depends(get_db)):
+    a = db.get(Approval, approval_id)
+    if not a:
+        raise HTTPException(404, "审批不存在")
+    a.status = "approved" if body.approved else "rejected"
+    a.decided_at = now()
+    p = db.get(Project, a.project_id)
+    if p and body.approved:
+        p.status = "running"
+        if a.task_id:
+            t = db.get(Task, a.task_id)
+            if t:
+                t.status = "READY"
+                t.attempts = 0
+                t.review_note = f"人工批准重试：{body.note}"[:500]
+        db.commit()
+        engine.start_run(p.id)
+    elif p and not body.approved:
+        p.status = "blocked"
+    db.commit()
+    add_audit(db, a.project_id, "user", "approval.decide", f"{a.kind} → {a.status}｜{body.note}")
+    db.commit()
+    return {"ok": True, "status": a.status}
+
+
+# ---------- 审计与成本 ----------
+@router.get("/projects/{project_id}/audit")
+def audit(project_id: str, db: Session = Depends(get_db)):
+    rows = db.scalars(select(AuditLog).where(AuditLog.project_id == project_id)
+                      .order_by(AuditLog.created_at.desc()).limit(200)).all()
+    return [{"id": x.id, "actor": x.actor, "action": x.action, "detail": x.detail,
+             "created_at": x.created_at.isoformat()} for x in rows]
+
+
+@router.get("/projects/{project_id}/toolcalls")
+def toolcalls(project_id: str, db: Session = Depends(get_db)):
+    rows = db.scalars(select(ToolCall).where(ToolCall.project_id == project_id)
+                      .order_by(ToolCall.created_at.desc()).limit(100)).all()
+    return [{"id": t.id, "tool": t.tool, "args": t.args, "ok": t.ok, "exit_code": t.exit_code,
+             "stdout": t.stdout[-600:], "stderr": t.stderr[-600:], "duration_ms": t.duration_ms,
+             "created_at": t.created_at.isoformat()} for t in rows]
+
+
+@router.get("/projects/{project_id}/usage")
+def usage(project_id: str, db: Session = Depends(get_db)):
+    p = _pid(project_id, db)
+    rows = db.scalars(select(UsageRecord).where(UsageRecord.project_id == project_id)).all()
+    by_model: dict[str, dict[str, float]] = {}
+    for u in rows:
+        k = f"{u.provider}/{u.model}"
+        d = by_model.setdefault(k, {"calls": 0, "cost": 0.0, "pt": 0, "ct": 0})
+        d["calls"] += 1
+        d["cost"] += u.cost_usd
+        d["pt"] += u.prompt_tokens
+        d["ct"] += u.completion_tokens
+    return {"budget_usd": p.budget_usd, "spent_usd": p.spent_usd, "reserved_usd": p.reserved_usd,
+            "calls": len(rows), "by_model": by_model}
+
+
+@router.get("/projects/{project_id}/checkpoints")
+def checkpoints(project_id: str, db: Session = Depends(get_db)):
+    rows = db.scalars(select(Checkpoint).where(Checkpoint.project_id == project_id)
+                      .order_by(Checkpoint.created_at.desc()).limit(10)).all()
+    return [{"id": c.id, "state": c.state, "created_at": c.created_at.isoformat()} for c in rows]
+
+
+@router.get("/health")
+def health():
+    return {"ok": True, "name": "nexus", "version": "0.1.0"}
+
+
+@router.get("/meta")
+def meta():
+    return {"team": [{"key": s["key"], "name": s["name"], "role": s["role"], "tools": s["tools"]} for s in TEAM_TEMPLATE],
+            "task_statuses": ["PENDING", "READY", "RUNNING", "BLOCKED", "WAITING_APPROVAL",
+                              "IN_REVIEW", "REWORK", "COMPLETED", "FAILED", "CANCELLED"]}

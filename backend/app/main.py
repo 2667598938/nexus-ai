@@ -1,0 +1,47 @@
+"""FastAPI 入口。"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import select
+
+from .api import router
+from .db import Provider, SessionLocal, init_db
+from .engine import recover_on_boot
+
+
+def bootstrap_mock_provider() -> None:
+    """首次启动时建一个确定性模拟器，保证离线也能把完整链路跑通（明确标记为 mock）。"""
+    with SessionLocal() as db:
+        if db.scalars(select(Provider)).first():
+            return
+        models = {f"mock-{k}": {"in": 2.0, "out": 4.0} for k in ["lead", "pm", "arch", "dev", "test", "reviewer"]}
+        db.add(Provider(name="本地确定性模拟器", kind="mock", base_url="mock://local",
+                        api_key_enc="", enabled=True, models=models,
+                        capabilities={"is_mock": True, "tools": True}))
+        db.commit()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    bootstrap_mock_provider()
+    recover_on_boot()
+    yield
+
+
+app = FastAPI(title="NEXUS AI", version="0.1.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["*"], allow_headers=["*"],
+)
+app.include_router(router)
+
+_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if _DIST.exists():
+    app.mount("/", StaticFiles(directory=str(_DIST), html=True), name="ui")

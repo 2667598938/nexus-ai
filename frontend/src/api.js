@@ -1,0 +1,36 @@
+const BASE = "/api";
+
+async function req(path, opts = {}) {
+  const r = await fetch(BASE + path, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  if (!r.ok) {
+    let msg = r.statusText;
+    try { msg = (await r.text()).slice(0, 200); } catch (e) { /* ignore */ }
+    throw new Error(msg);
+  }
+  return r.json();
+}
+
+export const api = {
+  projects: () => req("/projects"),
+  detail: (id) => req(`/projects/${id}`),
+  create: (b) => req("/projects", { method: "POST", body: JSON.stringify(b) }),
+  start: (id) => req(`/projects/${id}/start`, { method: "POST" }),
+  pause: (id) => req(`/projects/${id}/pause`, { method: "POST" }),
+  resume: (id) => req(`/projects/${id}/resume`, { method: "POST" }),
+  stop: (id) => req(`/projects/${id}/stop`, { method: "POST" }),
+  unlock: (id) => req(`/projects/${id}/unlock`, { method: "POST" }),
+  say: (id, content) => req(`/projects/${id}/say`, { method: "POST", body: JSON.stringify({ content }) }),
+  files: (id) => req(`/projects/${id}/files`),
+  file: (id, path) => req(`/projects/${id}/file?path=${encodeURIComponent(path)}`),
+  toolcalls: (id) => req(`/projects/${id}/toolcalls`),
+  audit: (id) => req(`/projects/${id}/audit`),
+  usage: (id) => req(`/projects/${id}/usage`),
+  approvals: () => req("/approvals"),
+  decide: (id, approved, note = "") =>
+    req(`/approvals/${id}/decide`, { method: "POST", body: JSON.stringify({ approved, note }) }),
+  providers: () => req("/providers"),
+  meta: () => req("/meta"),
+};
