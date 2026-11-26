@@ -21,7 +21,7 @@ from typing import Any, AsyncIterator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import codegen, dag, tools, verify
+from . import codegen, dag, registry, tools, verify
 from .agents import (
     TEAM_TEMPLATE, BudgetExceeded, build_messages, cross_vendor, ensure_team, get_agent, invoke,
     recall_memory, reserve_budget, settle_budget, vendor_of, who,
@@ -237,9 +237,9 @@ async def meeting_and_plan(project_id: str) -> None:
         sid = sess.id
         bus.publish(project_id, {"type": "meeting:start", "session_id": sid, "topic": sess.topic})
 
-        # 1) 独立立场：四个角色并行，互不可见
-        targets = [agents.get(k) for k in ("pm", "arch", "test", "reviewer")]
-        targets = [a for a in targets if a]
+        # 1) 独立立场：除主持外全部成员并行，互不可见。
+        # 不再写死 pm/arch/test/reviewer 四个人 —— 团队里有几个专家就该有几个人发言。
+        targets = registry.speakers(agents)
         prepared = []
         for a in targets:
             msgs = build_messages(db, project, a, purpose="stance",
@@ -283,7 +283,7 @@ async def meeting_and_plan(project_id: str) -> None:
                 bus.publish(project_id, {"type": "agent:error", "agent": a.name, "error": str(e)})
 
         # 3) 负责人裁决并冻结决策
-        lead = agents.get("lead")
+        lead = registry.pick(agents, registry.CAP_CHAIR)
         if lead:
             name_map = {a.name: who(a) for a in agents.values()}
             summary = "\n".join(
@@ -303,13 +303,19 @@ async def meeting_and_plan(project_id: str) -> None:
             db.commit()
             bus.publish(project_id, {"type": "decision", "code": d.code, "content": res.text[:1200]})
 
-            # 4) 拆任务
+            # 4) 拆任务。assignee 候选必须来自**当前真实团队**，不能写死 dev/reviewer，
+            # 否则游戏策划、文献研究员这类角色永远分不到任务。
+            roster = "；".join(
+                f'{a.key}={who(a)}（能力：{"/".join(sorted(registry.caps_of(a))) or "无"}）'
+                for a in agents.values() if a is not None)
             plan_msgs = build_messages(
                 db, project, lead, purpose="plan",
-                extra=f"【冻结决策】\n{res.text[:1500]}",
+                extra=f"【冻结决策】\n{res.text[:1500]}\n【当前团队成员与能力】\n{roster}",
                 instruction=("把项目拆成不超过 8 个可执行任务，只输出 JSON，不要解释。格式："
                              '{"tasks":[{"title":"...","goal":"...","acceptance":["可验证的标准"],'
-                             '"assignee":"dev","deps":[],"outputs":["相对路径"],"priority":1}]}。'
+                             '"assignee":"成员key","deps":[],"outputs":["相对路径"],"priority":1}]}。'
+                             "assignee 只能取上面团队名单里出现过的 key，按能力匹配分派，"
+                             "不要分给不具备该能力的成员；没有写文件能力的团队就不要安排写代码任务。"
                              "deps 用从 1 开始的任务序号；outputs 写这个任务会产出/修改的文件路径，"
                              "两个任务的 outputs 不要重叠，重叠会被强制串行。"),
             )
@@ -330,21 +336,29 @@ def _agent_id(agents: dict[str, Agent], key: str) -> str:
 
 def _create_tasks(db: Session, project: Project, agents: dict[str, Agent], items: list[dict[str, Any]]) -> None:
     if not items:
+        # 兜底任务按团队真实能力生成：没有 write_files 就不安排写代码
+        producer_key = (getattr(registry.pick(agents, registry.CAP_WRITE), "key", "")
+                        or getattr(registry.pick(agents, registry.CAP_RESEARCH), "key", "")
+                        or getattr(registry.pick(agents, registry.CAP_ANALYZE), "key", ""))
+        reviewer_key = getattr(registry.pick(agents, registry.CAP_REVIEW), "key", "")
         items = [
-            {"title": "实现核心功能", "goal": project.brief[:200], "acceptance": ["可运行", "覆盖主要需求"],
-             "assignee": "dev", "deps": []},
+            {"title": "产出核心成果", "goal": project.brief[:200], "acceptance": ["可验证", "覆盖主要需求"],
+             "assignee": producer_key, "deps": []},
             {"title": "独立质量审查", "goal": "按验收标准逐条核对", "acceptance": ["给出 PASS/FAIL 与证据"],
-             "assignee": "reviewer", "deps": ["1"]},
+             "assignee": reviewer_key, "deps": ["1"]},
         ]
     items = items[:12]
     created: list[Task] = []
     for i, it in enumerate(items, start=1):
-        owner = _agent_id(agents, it.get("assignee", "dev")) or _agent_id(agents, "dev")
+        owner = (_agent_id(agents, str(it.get("assignee") or ""))
+                 or getattr(registry.pick(agents, registry.CAP_WRITE), "id", "")
+                 or getattr(registry.pick(agents, registry.CAP_RESEARCH), "id", "")
+                 or getattr(registry.pick(agents, registry.CAP_ANALYZE), "id", ""))
         t = Task(
             project_id=project.id, title=str(it.get("title") or f"任务 {i}")[:180],
             goal=str(it.get("goal") or ""), acceptance=list(it.get("acceptance") or []),
             assignee_id=owner,
-            reviewer_id=_agent_id(agents, "reviewer"),
+            reviewer_id=getattr(registry.pick(agents, registry.CAP_REVIEW), "id", ""),
             priority=int(it.get("priority") or 2), attempts=0, max_attempts=3,
             budget_usd=float(it.get("estimate_usd") or 0.5),
             status="PENDING", deps=[],
@@ -442,7 +456,8 @@ async def execute_task(project_id: str, task_id: str) -> None:
         sid = session_id.id if session_id else new_id("s_")
 
         # 纯审查任务：不写代码，只核对
-        is_review_only = task.assignee_id == _agent_id(agents, "reviewer")
+        is_review_only = task.assignee_id == getattr(
+            registry.pick(agents, registry.CAP_REVIEW), "id", "\x00")
         _set_task(db, task, "RUNNING")
         bus.publish(project_id, {"type": "task:start", "id": task.id, "title": task.title})
         sp = open_span(db, project_id, "task", task.title, task_id=task.id,
@@ -454,7 +469,8 @@ async def execute_task(project_id: str, task_id: str) -> None:
         started = now()
         try:
             if is_review_only:
-                verdict, note, cost = await _review_all(db, project, task, agents.get("reviewer"), root, sid)
+                verdict, note, cost = await _review_all(
+                    db, project, task, registry.pick(agents, registry.CAP_REVIEW), root, sid)
             else:
                 verdict, note, cost = await _dev_cycle(db, project, task, agents, root, sid)
 
@@ -628,9 +644,10 @@ async def _write_file_chunked(db: Session, project: Project, task: Task, dev: Ag
 
 async def _dev_cycle(db: Session, project: Project, task: Task, agents: dict[str, Agent],
                      root: Path, sid: str) -> tuple[str, str, float]:
-    dev = agents.get("dev") or db.get(Agent, task.assignee_id)
+    dev = (registry.pick(agents, registry.CAP_WRITE)
+           or db.get(Agent, task.assignee_id))
     if not dev:
-        raise RuntimeError("缺少开发工程师智能体")
+        raise RuntimeError("团队里没有具备 write_files 能力的成员，无法执行产出任务")
     cost = 0.0
 
     # 1a) 先要文件清单，不要内容。
@@ -781,7 +798,7 @@ async def _dev_cycle(db: Session, project: Project, task: Task, agents: dict[str
             ref_notes.append(f"{rel} 调用了未定义的函数 {'、'.join(left[:6])}（补写一轮后仍缺）")
 
     # 2) 测试：真实执行
-    tester = agents.get("test")
+    tester = registry.pick(agents, registry.CAP_TEST)
     test_out = "未配置测试智能体"
     exit_code = None
     # 2a) 本次产出里如果就有测试脚本，直接真跑它，别让测试模型另编一行 node -e 糊过去。
@@ -854,7 +871,7 @@ async def _dev_cycle(db: Session, project: Project, task: Task, agents: dict[str
             exit_code = 1
 
     # 3) 独立审查：基于证据，且证据必须能回查到磁盘
-    reviewer = agents.get("reviewer")
+    reviewer = registry.pick(agents, registry.CAP_REVIEW, exclude=[dev.id])
     if not reviewer:
         return "FAIL", "缺少独立审查智能体，不允许自动通过", cost
     if reviewer.id == dev.id:
@@ -963,8 +980,10 @@ async def _arbitrate(db: Session, project: Project, task: Task, agents: dict[str
     这是"多智能体互相纠错"真正落地的一环：不是让两个模型轮流说话，
     而是在证据冲突时引入独立第三方，并且把裁决写成不可反悔的约束。
     """
-    dev, reviewer = agents.get("dev"), agents.get("reviewer")
-    candidates = [agents.get(k) for k in ("arch", "lead", "pm", "test")]
+    dev = registry.pick(agents, registry.CAP_WRITE)
+    reviewer = registry.pick(agents, registry.CAP_REVIEW)
+    # 仲裁者从全体成员里挑，不再限定 arch/lead/pm/test 四个固定角色
+    candidates = list(agents.values())
     arbiter = next((a for a in candidates
                     if a and a.id not in {getattr(dev, "id", ""), getattr(reviewer, "id", "")}
                     and cross_vendor(db, a, dev) and cross_vendor(db, a, reviewer)), None)

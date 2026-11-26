@@ -389,3 +389,112 @@ def test_builtins_not_flagged():
 def test_var_declared_callable_not_flagged():
     src = "var make = function(){ return 1; };\nlet go = () => 2;\nmake();\ngo();\n"
     assert codegen.undefined_calls(src) == []
+
+
+# ---------- v0.6 能力驱动调度：引擎不再认识角色名 ----------
+
+from types import SimpleNamespace  # noqa: E402
+from app import registry  # noqa: E402
+
+
+def _a(key, caps, aid=None):
+    return SimpleNamespace(id=aid or f"a_{key}", key=key, capabilities=caps,
+                           charter="职责边界", role=key)
+
+
+def test_legacy_agent_falls_back_to_key_caps():
+    """老库记录没有 capabilities 字段，必须仍能按历史含义调度。"""
+    old = SimpleNamespace(id="a1", key="dev", capabilities=[])
+    assert registry.caps_of(old) == {registry.CAP_WRITE}
+
+
+def test_pick_by_capability_ignores_role_name():
+    """角色叫 gameplay_dev 也要能被引擎取到——这是通用平台的关键。"""
+    team = {"gameplay_dev": _a("gameplay_dev", [registry.CAP_WRITE])}
+    got = registry.pick(team, registry.CAP_WRITE)
+    assert got is not None and got.key == "gameplay_dev"
+
+
+def test_pick_respects_exclude_for_independence():
+    team = {"x": _a("x", [registry.CAP_REVIEW], "id1"),
+            "y": _a("y", [registry.CAP_REVIEW], "id2")}
+    got = registry.pick(team, registry.CAP_REVIEW, exclude=["id1"])
+    assert got.id == "id2"
+
+
+def test_speakers_are_all_non_chair_not_four_fixed_roles():
+    team = {
+        "chair": _a("chair", [registry.CAP_CHAIR]),
+        "lit_reviewer": _a("lit_reviewer", [registry.CAP_RESEARCH]),
+        "methodologist": _a("methodologist", [registry.CAP_PLAN]),
+        "referee": _a("referee", [registry.CAP_REVIEW]),
+        "extra": _a("extra", [registry.CAP_ANALYZE]),
+    }
+    assert len(registry.speakers(team)) == 4
+
+
+def _spec(key, caps, vendor):
+    return {"role_key": key, "label": key, "capabilities": caps,
+            "charter": "有边界", "_vendor": vendor}
+
+
+def test_team_without_chair_rejected():
+    ok, errs = registry.validate_team([_spec("d", [registry.CAP_WRITE], "v1")])
+    assert not ok and any("主持" in e for e in errs)
+
+
+def test_team_with_two_chairs_rejected():
+    ok, errs = registry.validate_team([
+        _spec("c1", [registry.CAP_CHAIR], "v1"),
+        _spec("c2", [registry.CAP_CHAIR], "v2"),
+        _spec("r", [registry.CAP_REVIEW], "v3")])
+    assert not ok and any("主持" in e for e in errs)
+
+
+def test_team_without_reviewer_rejected():
+    ok, errs = registry.validate_team([
+        _spec("c", [registry.CAP_CHAIR], "v1"),
+        _spec("d", [registry.CAP_WRITE], "v2")])
+    assert not ok and any("独立审查" in e for e in errs)
+
+
+def test_same_vendor_reviewer_rejected():
+    """审查方与产出方同厂商＝交叉审查只是形式，必须拒。"""
+    ok, errs = registry.validate_team([
+        _spec("c", [registry.CAP_CHAIR], "v1"),
+        _spec("d", [registry.CAP_WRITE], "v2"),
+        _spec("r", [registry.CAP_REVIEW], "v2")], vendor_of=lambda m: m["_vendor"])
+    assert not ok and any("同一厂商" in e for e in errs)
+
+
+def test_research_team_without_write_files_is_valid():
+    """研究型团队没有 dev/test，必须能组建——这是方向纠偏的核心断言。"""
+    members = [_spec(m["role_key"], m["capabilities"], f"v{i}")
+               for i, m in enumerate(registry.library_for("research"))]
+    ok, errs = registry.validate_team(members, vendor_of=lambda m: m["_vendor"])
+    assert ok, errs
+    assert not any(registry.CAP_WRITE in m["capabilities"]
+                   and registry.CAP_TEST not in m["capabilities"] for m in members)
+
+
+def test_unknown_capability_and_missing_charter_rejected():
+    bad = {"role_key": "x", "label": "x", "capabilities": ["teleport"], "charter": ""}
+    ok, errs = registry.validate_team([bad])
+    assert not ok
+    assert any("未知能力" in e for e in errs)
+    assert any("职责边界" in e for e in errs)
+
+
+def test_member_with_no_capability_rejected():
+    ok, errs = registry.validate_team([
+        _spec("c", [registry.CAP_CHAIR], "v1"),
+        _spec("r", [registry.CAP_REVIEW], "v2"),
+        _spec("idle", [], "v3")])
+    assert not ok and any("不予组建" in e for e in errs)
+
+
+def test_role_library_covers_five_domains():
+    for kind in ("software", "game", "research", "data", "business"):
+        lib = registry.library_for(kind)
+        assert lib, kind
+        assert all(m["charter"] and m["acceptance"] for m in lib), kind

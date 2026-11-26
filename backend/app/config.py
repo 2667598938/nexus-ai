@@ -66,3 +66,6 @@ def mask_secret(plain: str) -> str:
 
 def new_token(n: int = 6) -> str:
     return secrets.token_hex(n)
+
+# 版本号单一来源：此前 main.py 写 0.1.0 而 /api/health 写 0.5.1，两处对不上。
+APP_VERSION = "0.6.0a1"

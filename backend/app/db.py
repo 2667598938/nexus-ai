@@ -77,13 +77,16 @@ class Agent(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("a_"))
     project_id: Mapped[str] = mapped_column(String(32), ForeignKey("projects.id", ondelete="CASCADE"), index=True)
-    key: Mapped[str] = mapped_column(String(40), index=True)  # pm/arch/dev/test/reviewer/lead
+    key: Mapped[str] = mapped_column(String(40), index=True)  # 任意角色标识，不再限定六种
     name: Mapped[str] = mapped_column(String(60))
     role: Mapped[str] = mapped_column(String(80))
     system_prompt: Mapped[str] = mapped_column(Text)
     provider_id: Mapped[str] = mapped_column(String(32), ForeignKey("model_providers.id"))
     model: Mapped[str] = mapped_column(String(80))
     tools: Mapped[list[str]] = mapped_column(JSON, default=list)
+    # v0.6：引擎按能力调度，不按角色名。老记录留空时由 registry.LEGACY_CAPS 回退。
+    capabilities: Mapped[list[str]] = mapped_column(JSON, default=list)
+    charter: Mapped[str] = mapped_column(Text, default="")
     file_scope: Mapped[list[str]] = mapped_column(JSON, default=list)
     max_calls: Mapped[int] = mapped_column(Integer, default=200)
     calls_used: Mapped[int] = mapped_column(Integer, default=0)

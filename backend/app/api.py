@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from . import codegen, dag, engine, tools
 from .agents import TEAM_TEMPLATE, ensure_team, vendor_of, who
-from .config import MAX_TOKENS_DEFAULT, WORKSPACE_DIR, decrypt_secret, encrypt_secret, mask_secret
+from .config import APP_VERSION, MAX_TOKENS_DEFAULT, WORKSPACE_DIR, decrypt_secret, encrypt_secret, mask_secret
 from .db import (
     Agent, Approval, Artifact, AuditLog, Checkpoint, Decision, MemoryEntry, Message, Project,
     Provider, SessionLocal, SessionRow, Span, Task, TaskAttempt, ToolCall, UsageRecord,
@@ -758,7 +758,7 @@ def file_diff(project_id: str, path: str = Query(...), vfrom: int = Query(0), vt
 
 @router.get("/health")
 def health():
-    return {"ok": True, "name": "nexus", "version": "0.5.1"}
+    return {"ok": True, "name": "nexus", "version": APP_VERSION}
 
 
 @router.get("/meta")

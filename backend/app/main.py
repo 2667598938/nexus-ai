@@ -10,7 +10,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 
+from . import registry
 from .api import router
+from .config import APP_VERSION
 from .db import Provider, SessionLocal, init_db
 from .engine import recover_on_boot
 
@@ -20,7 +22,9 @@ def bootstrap_mock_provider() -> None:
     with SessionLocal() as db:
         if db.scalars(select(Provider)).first():
             return
-        models = {f"mock-{k}": {"in": 2.0, "out": 4.0} for k in ["lead", "pm", "arch", "dev", "test", "reviewer"]}
+        # 模拟器不再绑定六个固定角色名：团队是动态组建的，模型槽位按能力开。
+        models = {f"mock-{c}": {"in": 2.0, "out": 4.0} for c in sorted(registry.CAPABILITIES)}
+        models["mock-generic"] = {"in": 2.0, "out": 4.0}
         db.add(Provider(name="本地确定性模拟器", kind="mock", base_url="mock://local",
                         api_key_enc="", enabled=True, models=models,
                         capabilities={"is_mock": True, "tools": True}))
@@ -35,7 +39,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="NEXUS AI", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="NEXUS AI", version=APP_VERSION, lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_methods=["*"], allow_headers=["*"],
