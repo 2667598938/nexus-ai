@@ -425,12 +425,7 @@ onUnmounted(() => { if (es.value) es.value.close(); });
 
         <div class="tabs">
           <button :class="{ on: view === 'meeting' }" @click="view = 'meeting'">{{ chatMode ? "团队对话" : "协作会议室" }}</button>
-          <template v-if="chatMode">
-            <button class="tab-p3" disabled title="P2 只做真实通信，任务数据在 P3 接入">任务看板 <i>P3</i></button>
-            <button class="tab-p3" disabled title="P2 没有真实文件产出，文件成果在 P3 接入">文件成果 <i>P3</i></button>
-            <button class="tab-p3" disabled title="P2 没有任务进度，项目进展在 P3 接入">项目进展 <i>P3</i></button>
-          </template>
-          <template v-else>
+          <template v-if="!chatMode">
             <button :class="{ on: view === 'board' }" @click="view = 'board'">任务看板</button>
             <button :class="{ on: view === 'dag' }" @click="view = 'dag'">依赖图</button>
             <button :class="{ on: view === 'evidence' }" @click="view = 'evidence'">文件与证据</button>
