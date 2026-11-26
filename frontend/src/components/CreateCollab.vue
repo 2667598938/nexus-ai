@@ -324,9 +324,9 @@ textarea:focus, .cc-input:focus { border-color: #8B7CF6; box-shadow: 0 0 0 3px r
 .cc-summary h3 { margin: 0 0 4px; font-size: 15px; }
 .cc-sum-row { display: flex; justify-content: space-between; gap: 8px; padding: 8px 0; border-top: 1px solid #EFF2F7; font-size: 11px; color: #667085; }
 .cc-sum-row b { color: #344054; text-align: right; }
-.cc-primary { border: none; border-radius: 8px; background: #159A63; color: #fff; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 3px 9px rgba(21, 154, 99, .18); }
-.cc-primary:hover { background: #118652; }
-.cc-primary:disabled { background: #B9DCCB; box-shadow: none; cursor: not-allowed; }
+.cc-primary { border: none; border-radius: 8px; background: #4F46E5; color: #fff; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 3px 9px rgba(79, 70, 229, .18); }
+.cc-primary:hover { background: #4338CA; }
+.cc-primary:disabled { background: #C7CBF5; box-shadow: none; cursor: not-allowed; }
 .cc-primary.big { width: 100%; margin-top: 12px; padding: 9px 12px; }
 .cc-actions {
   position: sticky; bottom: 0; z-index: 3;
@@ -345,7 +345,7 @@ textarea:focus, .cc-input:focus { border-color: #8B7CF6; box-shadow: 0 0 0 3px r
 @media (max-width: 1100px) {
   .cc-page { padding: 16px 16px 20px; }
   .cc-layout { grid-template-columns: 1fr; }
-  .cc-side { position: static; }
+  .cc-side { display: none; }
 }
 @media (max-width: 760px) {
   .cc-row2 { grid-template-columns: 1fr; }

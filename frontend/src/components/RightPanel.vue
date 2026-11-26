@@ -11,8 +11,9 @@ const props = defineProps({
   deliveries: { type: Array, default: () => [] },
   budget: { type: Object, default: null },
   messages: { type: Array, default: () => [] },
+  drawer: { type: Boolean, default: false },
 });
-const emit = defineEmits(["act", "decide", "requeue"]);
+const emit = defineEmits(["act", "decide", "requeue", "close"]);
 
 const chatMode = computed(() => props.project && props.project.mode === "chat");
 const chatStatusText = computed(() => {
@@ -58,8 +59,9 @@ const pendingApprovals = computed(() => props.approvals.filter((a) => a.status =
 
 <template>
   <aside class="right">
+    <button v-if="drawer" class="right-close" type="button" title="关闭" @click="$emit('close')">×</button>
     <div class="panel-h">
-      <h3>{{ chatMode ? "协作状态" : "执行状态" }}</h3>
+      <h3>{{ chatMode ? "项目概览" : "执行状态" }}</h3>
       <span class="x">{{ chatMode ? chatStatusText : (PROJECT_STATUS[project.status] || project.status) }}</span>
     </div>
 

@@ -286,10 +286,13 @@ function mention(a) {
 <template>
   <div class="meeting" ref="scroller" @scroll.passive="onScroll">
     <div class="meeting-inner">
-      <div v-if="!blocks.length" class="empty" style="padding:64px 0 40px">
-        <div style="font-size:12px;color:var(--muted)">还没有讨论记录</div>
-        <div style="margin-top:6px" v-if="readOnly">旧项目为只读：可查看历史、文件与导出，暂不能继续发言</div>
-        <div style="margin-top:6px" v-else>在下方 @ 一位成员，或直接说明目标，被点名的人会真实调用模型作答</div>
+      <div v-if="!blocks.length" class="empty-state">
+        <span class="empty-ico">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H8l-4 3v-5.2A8.5 8.5 0 1 1 21 11.5z"/><circle cx="9" cy="11.5" r="1"/><circle cx="13" cy="11.5" r="1"/><circle cx="17" cy="11.5" r="1"/></svg>
+        </span>
+        <b>还没有讨论记录</b>
+        <p v-if="readOnly">旧项目为只读：可查看历史、文件与导出，暂不能继续发言。</p>
+        <p v-else>在下方 @ 一位成员，或直接说明目标；被点名的人会真实调用模型作答。</p>
       </div>
 
       <div v-if="virtualOn && win.padTop" :style="{ height: win.padTop + 'px' }"></div>
