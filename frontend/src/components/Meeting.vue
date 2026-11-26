@@ -299,8 +299,10 @@ function mention(a) {
            :class="[isUser(b.m) ? 'user' : b.kind]"
            :style="isUser(b.m) ? {} : { '--agent': colorOf(b.m) }">
 
-        <!-- 项目负责人：右对齐气泡 -->
-        <div v-if="isUser(b.m)" class="ububble">
+        <!-- 项目负责人：与成员同一行结构，不再做成右侧聊天气泡 -->
+        <template v-if="isUser(b.m)">
+          <div class="ava uava">我</div>
+          <div class="ububble">
           <div class="uhead">
             <span>你</span>
             <span class="utag">项目负责人</span>
@@ -314,7 +316,8 @@ function mention(a) {
           <div v-if="(b.m.addressee_ids || []).length" class="uaddr">
             <span v-for="aid in b.m.addressee_ids" :key="aid">@{{ (agents.find(a => a.id === aid) || {}).display_name || (agents.find(a => a.id === aid) || {}).role || '成员' }}</span>
           </div>
-        </div>
+          </div>
+        </template>
 
         <!-- 系统消息：上限、预算、暂停。必须显式区别于成员发言，不能伪装成讨论结论 -->
         <template v-else-if="isSystem(b.m)">

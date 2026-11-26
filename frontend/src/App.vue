@@ -14,7 +14,8 @@ import Traces from "./components/Traces.vue";
 import DiffView from "./components/DiffView.vue";
 import CommandPalette from "./components/CommandPalette.vue";
 import Delivery from "./components/Delivery.vue";
-import { PROJECT_STATUS } from "./theme";
+import CreateCollab from "./components/CreateCollab.vue";
+import { PROJECT_STATUS, agentColor, agentRole, roleChar } from "./theme";
 
 const projects = ref([]);
 const providers = ref([]);
@@ -25,6 +26,8 @@ const deliveries = ref([]);
 const budget = ref(null);
 const guard = ref("go");
 const view = ref("meeting");
+const creating = ref(false);
+const createBrief = ref("");
 const busy = ref(false);
 const error = ref("");
 const activity = ref("");
@@ -333,6 +336,33 @@ async function createProject() {
   }
 }
 
+function startCreate(brief = "") {
+  createBrief.value = String(brief || "");
+  creating.value = true;
+  view.value = "meeting";
+}
+function cancelCreate() {
+  creating.value = false;
+  createBrief.value = "";
+}
+function navTo(v) {
+  if (!project.value) return;
+  creating.value = false;
+  view.value = v;
+}
+async function selectProject(id) {
+  creating.value = false;
+  view.value = "meeting";
+  await select(id);
+}
+async function onCreated(id) {
+  creating.value = false;
+  createBrief.value = "";
+  await refreshAll();
+  await select(id);
+  view.value = "meeting";
+}
+
 onMounted(async () => {
   try { await refreshAll(); } catch (e) { error.value = String(e.message || e); }
 });
@@ -340,86 +370,111 @@ onUnmounted(() => { if (es.value) es.value.close(); });
 </script>
 
 <template>
-  <div class="topbar">
-    <div class="brand"><span class="mark">N</span>NEXUS<span class="dim">AI</span></div>
-    <div class="sep"></div>
-    <div v-if="project" class="crumb">项目 <b>{{ project.name }}</b></div>
-    <div class="spacer"></div>
-
-    <span v-if="activity && running" class="activity">
-      <span class="spin"></span>{{ activity }}
-    </span>
-
-    <div v-if="project" class="budget-chip">
-      预算 <b>${{ (project.spent_usd || 0).toFixed(4) }}</b> / ${{ usd(project.budget_usd) }}
-      <span style="color:var(--faint)">{{ spentPct }}%</span>
-    </div>
-    <span v-if="project && chatMode" class="mode-chip">P2 · 真实协作通信</span>
-    <span v-if="project && legacy" class="mode-chip read">旧项目 · 只读</span>
-    <span v-if="project" class="status-pill" :class="project.status">
-      <span class="dot"></span>{{ chatMode ? (project.emergency_stop ? "已急停" : "协作中") : (PROJECT_STATUS[project.status] || project.status) }}
-    </span>
-
-    <button v-if="canStart" class="primary" :disabled="busy" @click="act(project.status === 'paused' ? 'resume' : 'start')">
-      {{ project.status === 'draft' ? '启动' : '继续' }}
-    </button>
-    <button v-if="project && project.status === 'running' && !chatMode" :disabled="busy" @click="act('pause')">暂停</button>
-    <button v-if="project && project.emergency_stop" :disabled="busy" @click="act('unlock')">解除急停</button>
-    <button v-if="project && ['draft','running','paused','blocked'].includes(project.status)"
-            class="danger" :disabled="busy || project.emergency_stop" @click="act('stop')">停止全部</button>
-  </div>
-
-  <div v-if="project" class="workspace">
+  <div v-if="project || creating" class="workspace" :class="{ 'create-shell': creating }">
     <Sidebar :projects="projects" :pid="pid" :agents="agents"
-             @select="select" />
+             :active-view="creating ? 'create' : view" :has-project="!!project"
+             @select="selectProject" @create="startCreate()" @nav="navTo" />
 
     <div class="main">
-      <div class="tabs">
-        <button :class="{ on: view === 'meeting' }" @click="view = 'meeting'">协作会议室</button>
-        <template v-if="!chatMode">
-          <button :class="{ on: view === 'board' }" @click="view = 'board'">任务看板</button>
-          <button :class="{ on: view === 'dag' }" @click="view = 'dag'">依赖图</button>
-          <button :class="{ on: view === 'evidence' }" @click="view = 'evidence'">文件与证据</button>
-          <button :class="{ on: view === 'diff' }" @click="view = 'diff'">返工差异</button>
-          <button :class="{ on: view === 'traces' }" @click="view = 'traces'">调用瀑布</button>
-          <button :class="{ on: view === 'costs' }" @click="view = 'costs'">调用明细</button>
-        </template>
-        <div class="line"></div>
-        <button :class="{ on: view === 'providers' }" @click="view = 'providers'">模型接入</button>
-        <button :class="{ on: view === 'team' }" @click="view = 'team'">团队配置</button>
-        <button v-if="!chatMode" :class="{ on: view === 'delivery' }" @click="view = 'delivery'">交付中心</button>
-        <span class="tab-meta">
-          {{ chatMode ? messages.length + " 条消息 · " + deliveries.filter(d => d.state === 'pending').length + " 条待处理投递" : tasks.length + " 任务 · " + messages.length + " 条记录" }}
-        </span>
-        <button class="cmdk-hint" @click="openPalette">Ctrl+K</button>
-      </div>
+      <CreateCollab v-if="creating" :providers="providers" :initial-brief="createBrief"
+                    @created="onCreated" @cancel="cancelCreate" />
 
-      <div v-if="error" class="banner">
-        <span>{{ error }}</span>
-        <button class="ghost sm" style="margin-left:auto" @click="error = ''">关闭</button>
-      </div>
+      <template v-else-if="project">
+        <div class="project-head">
+          <div class="ph-icon">{{ chatMode ? "◈" : "▣" }}</div>
+          <div class="ph-main">
+            <div class="ph-title">
+              {{ project.name }}
+              <span class="ph-badge" :class="chatMode ? 'chat' : project.status">
+                {{ chatMode ? (project.emergency_stop ? "已急停" : project.status === "paused" ? "已暂停" : "协作中") : (PROJECT_STATUS[project.status] || project.status) }}
+              </span>
+            </div>
+            <div class="ph-brief">{{ project.brief || "暂无项目描述" }}</div>
+            <div class="ph-meta">
+              <span class="ph-budget">预算 <b>${{ (project.spent_usd || 0).toFixed(4) }}</b> / ${{ usd(project.budget_usd) }} · {{ spentPct }}%</span>
+              <span v-if="chatMode" class="ph-tag">P2 · 真实协作通信</span>
+              <span v-if="legacy" class="ph-tag warn">旧项目 · 只读</span>
+              <span v-if="activity && running" class="ph-activity"><i class="spin"></i>{{ activity }}</span>
+            </div>
+          </div>
+          <div class="ph-actions">
+            <button v-if="chatMode && project.status !== 'paused' && !project.emergency_stop"
+                    :disabled="busy" @click="act('pause')">暂停自主派生</button>
+            <button v-if="chatMode && project.status === 'paused'" class="primary"
+                    :disabled="busy" @click="act('resume')">恢复自主派生</button>
+            <button v-if="canStart" class="primary" :disabled="busy"
+                    @click="act(project.status === 'paused' ? 'resume' : 'start')">
+              {{ project.status === 'draft' ? '启动' : '继续' }}
+            </button>
+            <button v-if="project.emergency_stop" :disabled="busy" @click="act('unlock')">解除急停</button>
+            <button @click="view = 'team'">成员设置</button>
+            <button v-if="['draft','running','paused','blocked'].includes(project.status)"
+                    class="danger" :disabled="busy || project.emergency_stop" @click="act('stop')">停止全部</button>
+          </div>
+        </div>
 
-      <Meeting v-if="view === 'meeting'" :messages="messages" :agents="agents"
-               :status="project.status" :running="running && !chatMode" :deliveries="deliveries"
-               :legacy="legacy" :mode="project.mode" :guard="guard" @say="say" />
-      <Board v-if="view === 'board'" :tasks="tasks" :agents="agents" @retry="retryTask" />
-      <DagView v-if="view === 'dag'" :pid="pid" :tasks="detail.tasks || []" />
-      <Evidence v-if="view === 'evidence'" :pid="pid" />
-      <DiffView v-if="view === 'diff'" :pid="pid" />
-      <Traces v-if="view === 'traces'" :pid="pid" />
-      <Costs v-if="view === 'costs'" :pid="pid" />
-      <Providers v-if="view === 'providers'" :providers="providers" @refresh="loadProviders" />
-      <Delivery v-if="view === 'delivery'" :pid="pid" :agents="agents" :tasks="tasks" @goto="view = $event.view" />
-      <Team v-if="view === 'team'" :project="project" :agents="agents" :providers="providers"
-            :busy="busy" @save="saveTeam" @changed="reloadDetail" />
+        <div v-if="agents.length" class="member-strip">
+          <span class="ms-label">团队成员 · {{ agents.length }}</span>
+          <span v-for="a in agents" :key="a.id" class="ms-chip" :title="a.role + ' · ' + a.model">
+            <span class="ms-ava" :style="{ background: agentColor(a) }">{{ roleChar(a) }}</span>
+            <span class="ms-name">{{ agentRole(a) }}</span>
+            <span v-if="a.capability_level === 'limited'" class="ms-limited">受限</span>
+          </span>
+          <button class="ghost sm" @click="view = 'team'">＋ 管理</button>
+        </div>
+
+        <div class="tabs">
+          <button :class="{ on: view === 'meeting' }" @click="view = 'meeting'">{{ chatMode ? "团队对话" : "协作会议室" }}</button>
+          <template v-if="chatMode">
+            <button class="tab-p3" disabled title="P2 只做真实通信，任务数据在 P3 接入">任务看板 <i>P3</i></button>
+            <button class="tab-p3" disabled title="P2 没有真实文件产出，文件成果在 P3 接入">文件成果 <i>P3</i></button>
+            <button class="tab-p3" disabled title="P2 没有任务进度，项目进展在 P3 接入">项目进展 <i>P3</i></button>
+          </template>
+          <template v-else>
+            <button :class="{ on: view === 'board' }" @click="view = 'board'">任务看板</button>
+            <button :class="{ on: view === 'dag' }" @click="view = 'dag'">依赖图</button>
+            <button :class="{ on: view === 'evidence' }" @click="view = 'evidence'">文件与证据</button>
+            <button :class="{ on: view === 'diff' }" @click="view = 'diff'">返工差异</button>
+            <button :class="{ on: view === 'traces' }" @click="view = 'traces'">调用瀑布</button>
+            <button :class="{ on: view === 'costs' }" @click="view = 'costs'">调用明细</button>
+          </template>
+          <div class="line"></div>
+          <button :class="{ on: view === 'providers' }" @click="view = 'providers'">模型接入</button>
+          <button :class="{ on: view === 'team' }" @click="view = 'team'">团队配置</button>
+          <button v-if="!chatMode" :class="{ on: view === 'delivery' }" @click="view = 'delivery'">交付中心</button>
+          <span class="tab-meta">
+            {{ chatMode ? messages.length + " 条消息 · " + deliveries.filter(d => d.state === 'pending').length + " 条待处理投递" : tasks.length + " 任务 · " + messages.length + " 条记录" }}
+          </span>
+          <button class="cmdk-hint" @click="openPalette">Ctrl+K</button>
+        </div>
+
+        <div v-if="error" class="banner">
+          <span>{{ error }}</span>
+          <button class="ghost sm" style="margin-left:auto" @click="error = ''">关闭</button>
+        </div>
+
+        <Meeting v-if="view === 'meeting'" :messages="messages" :agents="agents"
+                 :status="project.status" :running="running && !chatMode" :deliveries="deliveries"
+                 :legacy="legacy" :mode="project.mode" :guard="guard" @say="say" />
+        <Board v-if="view === 'board'" :tasks="tasks" :agents="agents" @retry="retryTask" />
+        <DagView v-if="view === 'dag'" :pid="pid" :tasks="detail.tasks || []" />
+        <Evidence v-if="view === 'evidence'" :pid="pid" />
+        <DiffView v-if="view === 'diff'" :pid="pid" />
+        <Traces v-if="view === 'traces'" :pid="pid" />
+        <Costs v-if="view === 'costs'" :pid="pid" />
+        <Providers v-if="view === 'providers'" :providers="providers" @refresh="loadProviders" />
+        <Delivery v-if="view === 'delivery'" :pid="pid" :agents="agents" :tasks="tasks" @goto="view = $event.view" />
+        <Team v-if="view === 'team'" :project="project" :agents="agents" :providers="providers"
+              :busy="busy" @save="saveTeam" @changed="reloadDetail" />
+      </template>
     </div>
 
-    <RightPanel :project="project" :tasks="tasks" :approvals="approvals" :agents="agents" :busy="busy"
+    <RightPanel v-if="project && !creating" :project="project" :tasks="tasks" :approvals="approvals" :agents="agents" :busy="busy"
                 :deliveries="deliveries" :budget="budget" :messages="messages"
                 @act="act" @decide="decide" @requeue="requeueDelivery" />
 
-    <CommandPalette :projects="projects" :tasks="tasks" :agents="agents" :has-project="!!project"
-                    @view="view = $event" @project="select" @action="act" />
+    <CommandPalette v-if="project && !creating" :projects="projects" :tasks="tasks" :agents="agents" :has-project="!!project"
+                    @view="view = $event" @project="selectProject" @action="act" />
   </div>
 
   <div v-else class="login-wrap">

@@ -44,6 +44,7 @@ export const api = {
   roles: (kind = "") => req("/registry/roles" + (kind ? `?kind=${kind}` : "")),
   teamPreview: (id, kind = "") =>
     req(`/projects/${id}/team/preview${kind ? "?kind=" + kind : ""}`, { method: "POST" }),
+  teamPlan: (b) => req("/team/plan", { method: "POST", body: JSON.stringify(b) }),
   addAgent: (id, b) => req(`/projects/${id}/agents`, { method: "POST", body: JSON.stringify(b) }),
   removeAgent: (id, aid) => req(`/projects/${id}/agents/${aid}`, { method: "DELETE" }),
   setCapability: (id, aid, level, reason = "") =>

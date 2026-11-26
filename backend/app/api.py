@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -59,6 +60,13 @@ class TeamAssignment(BaseModel):
 
 class TeamIn(BaseModel):
     assignments: list[TeamAssignment] = Field(default_factory=list)
+
+
+class TeamPlanIn(BaseModel):
+    """新建协作前的零成本团队预演，不创建项目、不调用模型。"""
+    brief: str
+    kind: str = ""
+    provider_ids: list[str] = Field(default_factory=list)
 
 
 class ProjectIn(BaseModel):
@@ -306,6 +314,84 @@ def _assert_priced(prov: Provider, model: str) -> None:
             f"{prov.name}/{model} 的单价还是 0：预算闸门永远不会触发，项目会无上限扣你的账户。"
             f"先到「模型接入」把这个模型的输入/输出单价改成服务商官网的真实价格，再绑定它",
         )
+
+
+def _usable_models(prov: Provider) -> list[str]:
+    """可进团队的模型：mock 或已填真实单价/官方免费。零单价真实模型会绕过预算闸门。"""
+    out: list[str] = []
+    for model, price in (prov.models or {}).items():
+        p = price or {}
+        if prov.kind == "mock" or p.get("free") or p.get("in") or p.get("out"):
+            out.append(model)
+    return out
+
+
+def _suggest_team_assignments(members: list[dict[str, Any]], providers: list[Provider]) -> list[dict[str, str]]:
+    """给预演团队挑“服务商 + 模型”。优先真实厂商、分散厂商；审查方尽量避开产出方。"""
+    candidates = [p for p in providers if p.enabled and _usable_models(p)]
+    # mock 排最后，先让用户看到真实模型；同厂商按名字稳定排序。
+    candidates.sort(key=lambda p: (p.kind == "mock", p.name))
+    used: dict[str, int] = {}
+    prod_vendors: set[str] = set()
+    review_vendors: set[str] = set()
+    out: list[dict[str, str]] = []
+    for i, m in enumerate(members):
+        caps = set(m.get("capabilities") or [])
+        pool = list(candidates)
+        if "review" in caps and prod_vendors:
+            independent = [p for p in pool if p.id not in prod_vendors]
+            if independent:
+                pool = independent
+        # 审查方先占住一家厂商；后续产出成员尽量避开它，保证交叉审查不是形式。
+        if caps & registry.PRODUCING and review_vendors:
+            independent = [p for p in pool if p.id not in review_vendors]
+            if independent:
+                pool = independent
+        pool.sort(key=lambda p: (used.get(p.id, 0), p.kind == "mock", p.name))
+        if not pool:
+            break
+        prov = pool[0]
+        models = _usable_models(prov)
+        stub = SimpleNamespace(key=m.get("role_key", ""), capabilities=list(caps))
+        model = _slot_for(models, stub, i)
+        out.append({
+            "key": m["role_key"], "provider_id": prov.id, "provider_name": prov.name,
+            "model": model,
+        })
+        used[prov.id] = used.get(prov.id, 0) + 1
+        if caps & registry.PRODUCING:
+            prod_vendors.add(prov.id)
+        if "review" in caps:
+            review_vendors.add(prov.id)
+    return out
+
+
+@router.post("/team/plan")
+def plan_team_preview(body: TeamPlanIn, db: Session = Depends(get_db)):
+    """新建协作前的团队预演：确定性组建，零模型调用、零费用、不落项目。"""
+    brief = body.brief.strip()
+    if len(brief) < 4:
+        raise HTTPException(400, "目标描述太短，至少写一句话")
+    plan = team.plan_team(brief, body.kind or None)
+    providers = db.scalars(select(Provider).where(Provider.enabled == True)).all()  # noqa: E712
+    if body.provider_ids:
+        wanted = set(body.provider_ids)
+        providers = [p for p in providers if p.id in wanted]
+    plan["suggested"] = _suggest_team_assignments(plan["members"], list(providers))
+    plan["providers_available"] = len(providers)
+    plan["warnings"] = []
+    if not providers:
+        plan["warnings"].append("没有启用的模型服务商，先在「模型接入」里配置")
+    elif len({x["provider_id"] for x in plan["suggested"]}) < 2:
+        plan["warnings"].append("当前只有一家可用厂商，产出与审查无法做到独立厂商")
+    by_id = {p.id: p for p in providers}
+    mock_keys = [x["key"] for x in plan["suggested"]
+                 if by_id.get(x["provider_id"]) and by_id[x["provider_id"]].kind == "mock"]
+    if mock_keys:
+        plan["warnings"].append(
+            "以下成员默认落到本地模拟器，不会产生真实模型回答：" + "、".join(mock_keys)
+        )
+    return plan
 
 
 @router.post("/projects")
