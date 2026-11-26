@@ -1,0 +1,159 @@
+{
+  "generated_at": "2026-11-26 16:44:02",
+  "gate": {
+    "mode": "gate",
+    "evidence_source": "确定性执行 + 人工标注，无模型调用",
+    "cases": [
+      {
+        "id": "D1",
+        "name": "持久化缺失",
+        "defect": true,
+        "exit_code": 2,
+        "expect": "FAIL",
+        "got": "FAIL",
+        "correct": true,
+        "verified_issues": 1,
+        "issues": 1,
+        "reason": "测试退出码非 0，证据优先",
+        "note": "",
+        "ms": 248,
+        "stderr": ""
+      },
+      {
+        "id": "D2",
+        "name": "边界 off-by-one（审查漏判）",
+        "defect": true,
+        "exit_code": 2,
+        "expect": "FAIL",
+        "got": "FAIL",
+        "correct": true,
+        "verified_issues": 0,
+        "issues": 0,
+        "reason": "测试退出码非 0，证据优先",
+        "note": "模型判 PASS，靠真实测试退出码兜住",
+        "ms": 203,
+        "stderr": ""
+      },
+      {
+        "id": "D3",
+        "name": "XSS 未转义（证据行号越界）",
+        "defect": true,
+        "exit_code": 2,
+        "expect": "FAIL",
+        "got": "FAIL",
+        "correct": true,
+        "verified_issues": 0,
+        "issues": 1,
+        "reason": "测试退出码非 0，证据优先",
+        "note": "审查证据是幻觉行号，但测试退出码非 0，仍应拦下",
+        "ms": 222,
+        "stderr": ""
+      },
+      {
+        "id": "D4",
+        "name": "空值未处理（测试覆盖不到）",
+        "defect": true,
+        "exit_code": 0,
+        "expect": "FAIL",
+        "got": "FAIL",
+        "correct": true,
+        "verified_issues": 1,
+        "issues": 1,
+        "reason": "1/1 条问题证据可核验",
+        "note": "测试通过，但审查给出可核验引文，应拦下",
+        "ms": 229,
+        "stderr": ""
+      },
+      {
+        "id": "D5",
+        "name": "排序不稳定（审查幻觉驳回）",
+        "defect": true,
+        "exit_code": 0,
+        "expect": "PASS",
+        "got": "PASS",
+        "correct": true,
+        "verified_issues": 0,
+        "issues": 1,
+        "reason": "判 FAIL 但没有任何一条证据能在文件里回查到",
+        "note": "测试通过 + 证据不可核验 → 不允许幻觉驱动返工（已知漏检，计入漏检率）",
+        "ms": 237,
+        "stderr": ""
+      },
+      {
+        "id": "D6",
+        "name": "删除后计数残留",
+        "defect": true,
+        "exit_code": 2,
+        "expect": "FAIL",
+        "got": "FAIL",
+        "correct": true,
+        "verified_issues": 1,
+        "issues": 1,
+        "reason": "测试退出码非 0，证据优先",
+        "note": "",
+        "ms": 209,
+        "stderr": ""
+      },
+      {
+        "id": "C1",
+        "name": "干净样本·基础",
+        "defect": false,
+        "exit_code": 0,
+        "expect": "PASS",
+        "got": "PASS",
+        "correct": true,
+        "verified_issues": 0,
+        "issues": 0,
+        "reason": "无可核验的阻断问题",
+        "note": "",
+        "ms": 199,
+        "stderr": ""
+      },
+      {
+        "id": "C2",
+        "name": "干净样本·审查幻觉驳回",
+        "defect": false,
+        "exit_code": 0,
+        "expect": "PASS",
+        "got": "PASS",
+        "correct": true,
+        "verified_issues": 0,
+        "issues": 1,
+        "reason": "判 FAIL 但没有任何一条证据能在文件里回查到",
+        "note": "误报防护：干净代码不能被幻觉证据打回",
+        "ms": 201,
+        "stderr": ""
+      }
+    ],
+    "defect_detection_rate": 0.8333,
+    "false_positive_rate": 0.0,
+    "missed": [
+      "D5"
+    ],
+    "false_positives": [],
+    "hallucination_blocked": [
+      "D5",
+      "C2"
+    ],
+    "total_ms": 1748,
+    "cost_usd": 0.0
+  },
+  "e2e": {
+    "mode": "e2e",
+    "evidence_source": "本地确定性模拟器（写死分支），不代表模型能力",
+    "project_id": "p_757c713ff6194d",
+    "status": "completed",
+    "tasks_total": 3,
+    "tasks_completed": 3,
+    "reworked_tasks": [
+      {
+        "title": "实现核心功能与数据持久化",
+        "attempts": 2
+      }
+    ],
+    "rework_loop_closed": true,
+    "calls": 20,
+    "cost_usd": 0.0,
+    "ok": true
+  }
+}

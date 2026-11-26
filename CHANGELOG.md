@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.5.0 — 2026-11-26（硬技术深化：并行调度 / 证据仲裁 / 自研算法）
+
+先规划后动工，规划见 `docs/ROADMAP_0.5.md`。取舍原则：砍掉装饰性范围（12 页、5 种会议模式、导出），把预算和工时投到能拿出证据的硬能力上。
+
+### 编排引擎
+- **拆掉玩具级硬上限**：删除单文件 120 行 / 样式 100 行与 `plan_items[:6]` 截断，改 `MAX_FILES_PER_TASK=24`
+- **锚点分块续写**：每轮返回 `{path,content,done}`，未完成时把已写内容末 20 行回喂要求从断点续写，服务端拼接后一次落盘；`MAX_CHUNKS=12`、重复停滞检测、512KB 单文件上限
+- **语法门禁**：落盘前 `.js→node --check`、`.py→compile()`、`.json→json.loads`、`.html→标签栈平衡`、`.css→花括号平衡`；不通过自动发一次定点修复请求，写 `code.syntax_repair` 审计与 `code:repair` 事件，仍不通过才判 FAIL
+- **DAG 分层并行**：新增 `dag.py`（DFS 三色环检测、最长路径分层、Kahn 拓扑、重心排序 4 轮上下扫）；调度改 `_pick_wave()`——依赖满足 + **文件级写锁**（outputs 交集强制串行，未声明 outputs 视为与他人互斥），`MAX_PARALLEL_TASKS=3`，`asyncio.gather` 真并行，推 `wave:start`/`wave:end`
+- **证据可核验**：新增 `verify.py`，审查意见逐条回查（`path:line`、`第N行`、反引号引文、≥12 字连续片段、缺失类断言需点名真实文件），产出 PASS / FAIL / **UNVERIFIED**
+- **跨厂商仲裁**：UNVERIFIED 先追问一次，仍不可核验则交仲裁；测试退出码 0 但审查只给 P2/P3 也触发仲裁。仲裁者必须与开发、审查**都不同厂商**，裁决写 Decision + pinned 记忆 + `review.arbitrated` 审计
+- 审查意见现在标注「跨厂商独立审查 / 同厂商审查（独立性仅形式上成立）」并附逐条 ✓/✗ 核验结果
+
+### 上下文与可观测
+- **BM25 记忆召回**（`retrieval.py`）：英文词 + 中文二元组分词，k1=1.5 / b=0.75，IDF 变体保证非负，pinned 加权 1.6
+- **抽取式摘要压缩**：句频加权 + 位置权重 + 结论词权重 2.5，先按归一化文本去重再统计词频（否则被复读句淹没）；近期原文占 66% 预算，更早讨论压缩而非丢弃
+- **全链路追踪**：新增 `spans` 表与 `tracing.py`，用 contextvars 维护父子（asyncio 分支自动复制上下文），每次模型调用与每个任务各一个 span；`GET /projects/{id}/traces` 返回瀑布 + 按类型聚合
+
+### 安全与成本
+- **Windows Job Object 进程容器**（`winjob.py`，ctypes 调 kernel32）：`KILL_ON_JOB_CLOSE` + 内存/进程限额，512MB/进程、8 进程上限，退出时连带杀全进程树；命令返回 `contained` 标志
+- **命令白名单准入**：`ALLOWED_HEADS`（node/python/py/deno/bun/findstr/type/dir/echo/more/sort/find/grep/cat/ls/head/tail/wc）+ git 只读子命令；`_split_segments()` 引号感知切段，不再把 `node -e "if(a&&b)"` 里的 `&&` 当分隔符；内部 git 操作走 `trusted=True`
+- **预算原子性**（并行的前提）：`reserve_budget` 改带条件的原子 `UPDATE ... WHERE spent+reserved+ceiling<=budget`，rowcount=0 才抛 BudgetExceeded；`settle_budget` 用 `func.max` 原子增减
+- **方舟思考开关**：豆包方舟 seed-2-1 系列思考 token 不受 `max_tokens` 约束，实测一次 250 字请求申请 400 token、实际输出 7194，单次成本放大 18 倍。现对 volces/ark 端点显式关思考；个别端点不认 `thinking` 字段时去掉该字段重试一次
+- **成本超限留痕**：输出 token 超申请额度 1.5 倍即写 `cost.overrun` 审计并推 `cost:overrun` 事件，不让用户事后看账单才发现
+- SQLite 轻量迁移：`db._migrate()` 用 inspect + PRAGMA 比对缺列并 `ALTER TABLE ADD COLUMN`
+
+### 真实跑打出来的补丁（花的钱买到的信息）
+
+项目 `p_98c70d954c0942`：8/8 任务 `completed`，127 次真实调用，$0.2565 / 预算 $0.50，4 个任务经历返工并全部闭环，最大产出文件 1393 行。跑的过程中暴露并修掉：
+
+- **方舟思考不受 max_tokens 约束**：一次 250 字立场请求申请 400 token、实际输出 7194，成本放大 18 倍。对 volces/ark 端点显式关思考；端点不认 `thinking` 字段时去掉重试一次。关思考后同一场会议从"跑一半花 $0.0070"变成"跑完花 $0.0052"
+- **成本超限不留痕**：输出超申请额度 1.5 倍写 `cost.overrun` 审计 + 推事件
+- **测试被策略拒绝当成代码缺陷**：`... && if ...` 被白名单挡下返回 126，引擎判测试失败，白烧两轮返工。改为回喂原因重问一次，仍不合规则标"未执行"
+- **测试脚本写了却从没跑过**：产出 1393 行 `check.js`，语法门禁过但运行即 `ReferenceError`。现在产出含测试脚本就直接执行；另加零成本 `POST /projects/{id}/selfcheck` 与「复核产出（不花钱）」按钮
+- **JSON 被 token 上限切断整块作废**：新增 `codegen.salvage_truncated()` 手工扫描字符串字面量、解转义、截到最后一个完整行，当未完成块继续续写。实测 `check.js` 从"写不出来"变成 24477B 落盘
+- **审查方判 PASS 但测试退出码非 0**：新增仲裁分支，让第三厂商分清"代码缺陷"还是"测试断言写错"，并把审查方逐条说明喂给仲裁者
+- **已完成任务挂着上一轮 FAIL 原文**：`_set_task(..., "COMPLETED", note)` 补传结论；历史数据用 `scripts/fix_notes.py` 按最后一轮 TaskAttempt 回填
+- **立场/质疑阶段吐 JSON 与命令**：提示词显式禁止，讨论区不再混进命令 JSON 和 PASS 结论
+- **交付消息铺一屏带 `\n` 的原始 JSON**：`Meeting.shape()` 识别单文件协议与截断片段，渲染成交付卡/续写卡，同路径分块按内容合并
+- **pytest 把正在真实跑的项目按停了**：`tests/conftest.py` 改用独立临时数据目录
+
+### 前端（自研算法，TypeScript）
+- `algo/diff.ts`：**Myers O(ND)** 差分带 trace 回溯 + 上下文合块 + 统计，编辑距离超 4000 退化整块替换
+- `algo/graph.ts`：最长路径分层 + 6 轮重心排序 + 三次贝塞尔连线
+- `algo/fuzzy.ts`：子序列打分，词首/驼峰/连续命中加分
+- `algo/virtual.ts`：前缀和高度缓存 + 二分 `indexAt` + 窗口计算
+- 新视图：**任务依赖图**（SVG 自绘拓扑、缩放、点节点看产出与审查意见）、**调用瀑布**（span 时间轴、类型筛选、最慢三次）、**返工差异**（统一/并排双视图、只看改动）、**命令面板**（Ctrl+K，中文子序列 + 英文别名）
+- 会议室虚拟滚动（>80 条启用，动态高度回填、回到最新按钮）；顶栏运行态胶囊消费 `code:chunk`/`code:repair`/`wave:start`/`agent:start`
+- 标签扩到 9 个；`tsconfig.json` strict，`npm run typecheck` 零错误
+
+### 测试与评测
+- `backend/tests/test_engine.py` 新增 29 项：BM25 排序/中文二元组/摘要保决策、DAG 环/分层/拓扑/重心、续写停滞/锚点、语法门禁四语言、证据核验四态、白名单/引号切段/git 只读、预算原子性、并行波次文件冲突、依赖门控、方舟关思考/thinking 字段回退/GLM-5 保持思考、截断抢救四例。**全量 38 passed**
+- `backend/tests/conftest.py`：测试改用独立临时数据目录。此前 `test_recovery` 直连生产库调 `recover_on_boot()`，一次 pytest 把正在真实跑的项目按停了
+- `benchmarks/run.py` 三种口径严格分开：**gate**（离线确定性，8 样本人工标注 ground truth，真跑 node 断言）、**e2e**（本地模拟器完整流水线）、**real**（必须 `--allow-spend`）。6 个植入缺陷 + 2 个干净对照
+- gate 实测检出率 **83.3%**、误报率 **0.0%**，唯一漏检 D5（测试通过 + 审查证据不可核验 → 按证据优先放行，防幻觉的自觉代价）
+- `scripts/real_run.py`：真实跨厂商团队跑完整闭环并落 `benchmarks/real_report.json`
+
+### 会议提示词
+- 立场与质疑阶段显式禁止输出 JSON / 代码块 / shell 命令 / 审查结论格式。此前测试与审查角色在这两个阶段直接吐命令 JSON 和 PASS 结论，污染讨论
+
+## 0.4.3 — 2026-11-26（去人名，职责即身份）
+
+- 界面与提示词一律用**职责**作主标识（项目主控 / 产品经理 / 技术架构师 / 开发工程师 / 测试工程师 / 独立质量审查员），不再给 AI 成员取人名
+- 前端 `ROLE_LABEL` / `ROLE_SHORT` / `ROLE_CHAR`，后端 `ROLE_CN` / `who()`；人名只留在数据库与审计里
+- @ 按钮改 `@主控` / `@产品` / `@架构` / `@开发` / `@测试` / `@审查`
+
 ## 0.4.2 — 2026-11-26（导航与消息流重构）
 
 ### 布局

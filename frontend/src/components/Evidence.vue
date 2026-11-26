@@ -48,9 +48,21 @@ async function loadEvidence() {
   } catch (e) { err.value = String(e.message || e); }
 }
 
-watch(() => props.pid, () => { current.value = null; content.value = ""; loadFiles(); loadEvidence(); });
+watch(() => props.pid, () => { current.value = null; content.value = ""; check.value = null; loadFiles(); loadEvidence(); });
 watch(tab, (v) => { if (v === "evidence") loadEvidence(); else loadFiles(); });
 onMounted(() => { loadFiles(); loadEvidence(); });
+
+// 零成本复核：语法门禁 + 真跑工作区测试脚本，不调用任何模型
+const check = ref(null);
+const checking = ref(false);
+async function selfcheck() {
+  checking.value = true;
+  err.value = "";
+  try {
+    check.value = await api.selfcheck(props.pid);
+  } catch (e) { err.value = String(e.message || e); }
+  checking.value = false;
+}
 </script>
 
 <template>
@@ -96,6 +108,35 @@ onMounted(() => { loadFiles(); loadEvidence(); });
 
     <div class="preview">
       <div v-if="err" style="color:var(--err);font-size:11.5px;margin-bottom:6px">{{ err }}</div>
+
+      <div class="sc-bar">
+        <button class="sc-btn" :disabled="checking" @click="selfcheck">
+          {{ checking ? "复核中…" : "复核产出（不花钱）" }}
+        </button>
+        <span class="sc-hint">语法门禁 + 真跑工作区测试脚本，不调用模型</span>
+        <template v-if="check">
+          <span class="chip" :class="check.ok ? 'ok' : 'bad'">
+            {{ check.ok ? "全部通过" : "发现问题" }}
+          </span>
+          <span class="sc-hint">{{ check.files }} 文件 · 语法失败 {{ check.syntax_failed }} · 脚本失败 {{ check.run_failed }}</span>
+        </template>
+      </div>
+
+      <div v-if="check && !check.ok" class="sc-detail">
+        <div v-for="s in check.syntax.filter(x => !x.ok)" :key="'s' + s.path" class="sc-item">
+          <b>{{ s.path }}</b> 语法：{{ s.error }}
+        </div>
+        <div v-for="r in check.runs.filter(x => !x.ok)" :key="'r' + r.path" class="sc-item">
+          <b>{{ r.cmd }}</b> 退出码 {{ r.exit_code }}
+          <pre class="sc-out">{{ (r.stderr || r.stdout || "").slice(-900) }}</pre>
+        </div>
+      </div>
+      <div v-else-if="check && check.runs.length" class="sc-detail ok">
+        <div v-for="r in check.runs" :key="r.path" class="sc-item">
+          <b>{{ r.cmd }}</b> 退出码 0 · {{ r.duration_ms }}ms · 进程容器 {{ r.contained ? "已启用" : "未启用" }}
+        </div>
+      </div>
+
       <div v-if="current" class="prev-head">
         <span style="color:var(--faint);font-size:11px">{{ iconOf(current) }}</span>
         <span class="fn">{{ current }}</span>

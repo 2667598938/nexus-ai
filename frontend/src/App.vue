@@ -9,6 +9,10 @@ import RightPanel from "./components/RightPanel.vue";
 import Providers from "./components/Providers.vue";
 import Team from "./components/Team.vue";
 import Costs from "./components/Costs.vue";
+import DagView from "./components/DagView.vue";
+import Traces from "./components/Traces.vue";
+import DiffView from "./components/DiffView.vue";
+import CommandPalette from "./components/CommandPalette.vue";
 import { PROJECT_STATUS } from "./theme";
 
 const projects = ref([]);
@@ -19,6 +23,7 @@ const messages = ref([]);
 const view = ref("meeting");
 const busy = ref(false);
 const error = ref("");
+const activity = ref("");
 const es = ref(null);
 
 const project = computed(() => detail.value?.project || null);
@@ -108,6 +113,20 @@ function handle(e) {
     if (pid.value) api.detail(pid.value).then((d) => { detail.value = d; });
   } else if (e.type === "audit:denied") {
     error.value = `安全策略拦截：${e.tool} ${e.path || e.cmd || ""}`;
+  } else if (e.type === "code:chunk") {
+    activity.value = `正在写 ${e.path} · 第 ${e.part} 块 · ${e.bytes} 字节`;
+  } else if (e.type === "code:repair") {
+    activity.value = `语法门禁：${e.path} ${e.ok ? "已修复" : "仍有错"}`;
+  } else if (e.type === "wave:start") {
+    activity.value = `并行执行 ${e.ids.length} 个任务`;
+  } else if (e.type === "wave:end") {
+    activity.value = "";
+  } else if (e.type === "dag:update") {
+    if (view.value === "dag" && pid.value) api.detail(pid.value).then((d) => { detail.value = d; });
+  } else if (e.type === "agent:start") {
+    activity.value = `${e.provider || ""} ${e.model || ""} 响应中`;
+  } else if (e.type === "task:failed" || e.type === "task:error") {
+    activity.value = "";
   }
 }
 
@@ -128,6 +147,10 @@ function scrollBottom() {
     const el = document.querySelector(".meeting");
     if (el) el.scrollTop = el.scrollHeight;
   });
+}
+
+function openPalette() {
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true }));
 }
 
 async function act(kind) {
@@ -254,6 +277,10 @@ onUnmounted(() => { if (es.value) es.value.close(); });
     <div v-if="project" class="crumb">项目 <b>{{ project.name }}</b></div>
     <div class="spacer"></div>
 
+    <span v-if="activity && running" class="activity">
+      <span class="spin"></span>{{ activity }}
+    </span>
+
     <div v-if="project" class="budget-chip">
       预算 <b>${{ (project.spent_usd || 0).toFixed(4) }}</b> / ${{ usd(project.budget_usd) }}
       <span style="color:var(--faint)">{{ spentPct }}%</span>
@@ -279,12 +306,16 @@ onUnmounted(() => { if (es.value) es.value.close(); });
       <div class="tabs">
         <button :class="{ on: view === 'meeting' }" @click="view = 'meeting'">协作会议室</button>
         <button :class="{ on: view === 'board' }" @click="view = 'board'">任务看板</button>
+        <button :class="{ on: view === 'dag' }" @click="view = 'dag'">依赖图</button>
         <button :class="{ on: view === 'evidence' }" @click="view = 'evidence'">文件与证据</button>
+        <button :class="{ on: view === 'diff' }" @click="view = 'diff'">返工差异</button>
+        <button :class="{ on: view === 'traces' }" @click="view = 'traces'">调用瀑布</button>
         <button :class="{ on: view === 'costs' }" @click="view = 'costs'">调用明细</button>
         <div class="line"></div>
         <button :class="{ on: view === 'providers' }" @click="view = 'providers'">模型接入</button>
         <button :class="{ on: view === 'team' }" @click="view = 'team'">团队配置</button>
         <span class="tab-meta">{{ tasks.length }} 任务 · {{ messages.length }} 条记录</span>
+        <button class="cmdk-hint" @click="openPalette">Ctrl+K</button>
       </div>
 
       <div v-if="error" class="banner">
@@ -295,7 +326,10 @@ onUnmounted(() => { if (es.value) es.value.close(); });
       <Meeting v-if="view === 'meeting'" :messages="messages" :agents="agents"
                :status="project.status" :running="running" @say="say" />
       <Board v-if="view === 'board'" :tasks="tasks" :agents="agents" @retry="retryTask" />
+      <DagView v-if="view === 'dag'" :pid="pid" :tasks="detail.tasks || []" />
       <Evidence v-if="view === 'evidence'" :pid="pid" />
+      <DiffView v-if="view === 'diff'" :pid="pid" />
+      <Traces v-if="view === 'traces'" :pid="pid" />
       <Costs v-if="view === 'costs'" :pid="pid" />
       <Providers v-if="view === 'providers'" :providers="providers" @refresh="loadProviders" />
       <Team v-if="view === 'team'" :project="project" :agents="agents" :providers="providers"
@@ -304,6 +338,9 @@ onUnmounted(() => { if (es.value) es.value.close(); });
 
     <RightPanel :project="project" :tasks="tasks" :approvals="approvals" :agents="agents" :busy="busy"
                 @act="act" @decide="decide" />
+
+    <CommandPalette :projects="projects" :tasks="tasks" :agents="agents" :has-project="!!project"
+                    @view="view = $event" @project="select" @action="act" />
   </div>
 
   <div v-else class="login-wrap">

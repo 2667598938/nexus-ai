@@ -26,6 +26,7 @@ export const api = {
   files: (id) => req(`/projects/${id}/files`),
   file: (id, path) => req(`/projects/${id}/file?path=${encodeURIComponent(path)}`),
   toolcalls: (id) => req(`/projects/${id}/toolcalls`),
+  selfcheck: (id) => req(`/projects/${id}/selfcheck`, { method: "POST" }),
   audit: (id) => req(`/projects/${id}/audit`),
   usage: (id) => req(`/projects/${id}/usage`),
   approvals: () => req("/approvals"),
@@ -43,5 +44,10 @@ export const api = {
   retryTask: (pid, taskId, reason = "") =>
     req(`/projects/${pid}/tasks/${taskId}/retry`, { method: "POST", body: JSON.stringify({ reason }) }),
   costs: (id) => req(`/projects/${id}/costs`),
+  dag: (id) => req(`/projects/${id}/dag`),
+  traces: (id) => req(`/projects/${id}/traces`),
+  versions: (id, path) => req(`/projects/${id}/versions?path=${encodeURIComponent(path)}`),
+  diff: (id, path, vfrom = 0, vto = 0) =>
+    req(`/projects/${id}/diff?path=${encodeURIComponent(path)}&vfrom=${vfrom}&vto=${vto}`),
   meta: () => req("/meta"),
 };

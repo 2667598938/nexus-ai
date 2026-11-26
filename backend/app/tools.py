@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import winjob
+
 MAX_FILE_BYTES = 512 * 1024
 MAX_OUTPUT_CHARS = 4000
 DEFAULT_TIMEOUT = 60
@@ -32,6 +34,57 @@ DENY_PATTERNS = [
     r"\bnc\s+-", r"\bssh\b", r"\bscp\b", r"\bgit\s+push\b", r"\bdocker\b",
 ]
 ABSOLUTE_HINT = re.compile(r"(^|[\s\"'=])([a-zA-Z]:[\\/]|\\\\|/etc/|/var/|~/)")
+
+# v0.5：黑名单之外再加白名单。黑名单只能挡"已知的坏"，白名单挡"未知的一切"。
+# 模型生成的验证命令只需要这几种解释器与只读文件命令，没有必要放开整个 shell。
+ALLOWED_HEADS = {
+    "node", "python", "python3", "py", "deno", "bun",
+    "findstr", "type", "dir", "echo", "more", "sort", "find",
+    "grep", "cat", "ls", "head", "tail", "wc",  # 非 Windows 平台的等价命令
+}
+GIT_READONLY = {"status", "log", "diff", "show", "rev-parse", "ls-files", "branch"}
+_SEGMENT_SPLIT = re.compile(r"&&|\|\||[|;&\n]")
+
+
+def _split_segments(cmd: str) -> list[str]:
+    """按 shell 连接符切段，但引号内的内容不切。
+
+    `node -e "if(a&&b)"` 里的 && 属于 JS 代码，不是命令分隔符；
+    朴素 split 会把它切成两段并把 "b)" 当成命令头，导致合法命令被误杀。
+    """
+    # 逐字符扫描，遇到引号跳过整段
+    parts, cur, q = [], [], ""
+    i = 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if q:
+            cur.append(ch)
+            if ch == q:
+                q = ""
+            i += 1
+            continue
+        if ch in "\"'":
+            q = ch
+            cur.append(ch)
+            i += 1
+            continue
+        m = _SEGMENT_SPLIT.match(cmd, i)
+        if m:
+            parts.append("".join(cur))
+            cur = []
+            i += len(m.group(0))
+            continue
+        cur.append(ch)
+        i += 1
+    parts.append("".join(cur))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _head(segment: str) -> str:
+    tok = segment.split()[0] if segment.split() else ""
+    tok = tok.strip("\"'()")
+    tok = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return tok[:-4] if tok.endswith(".exe") else tok
 
 
 class ToolError(Exception):
@@ -111,13 +164,31 @@ def delete_file(root: Path, rel: str) -> dict[str, Any]:
     return {"path": rel, "deleted": True}
 
 
-def check_command(cmd: str) -> None:
+def check_command(cmd: str, *, trusted: bool = False) -> None:
     low = cmd.lower()
     for pat in DENY_PATTERNS:
         if re.search(pat, low):
             raise ToolError(f"命令被安全策略拒绝（命中 {pat}）：{cmd[:120]}")
     if ABSOLUTE_HINT.search(cmd):
         raise ToolError("命令中不允许出现工作区外的绝对路径")
+    if trusted:
+        return
+    for seg in _split_segments(cmd):
+        head = _head(seg)
+        if not head:
+            continue
+        if head == "git":
+            sub = seg.split()[1].lower() if len(seg.split()) > 1 else ""
+            if sub.startswith("-"):  # git -c k=v commit ...
+                toks = [t for t in seg.split() if not t.startswith("-") and "=" not in t]
+                sub = toks[1].lower() if len(toks) > 1 else ""
+            if sub not in GIT_READONLY:
+                raise ToolError(f"模型只能执行只读 git 子命令，拒绝 git {sub or '(空)'}")
+            continue
+        if head not in ALLOWED_HEADS:
+            raise ToolError(
+                f"命令头「{head}」不在白名单内。只允许 {'/'.join(sorted(ALLOWED_HEADS)[:8])} 等解释器与只读命令，"
+                f"拒绝：{seg[:100]}")
 
 
 def _minimal_env() -> dict[str, str]:
@@ -128,30 +199,50 @@ def _minimal_env() -> dict[str, str]:
     return env
 
 
-def run_command(root: Path, cmd: str, timeout: int = DEFAULT_TIMEOUT) -> dict[str, Any]:
-    check_command(cmd)
+def run_command(root: Path, cmd: str, timeout: int = DEFAULT_TIMEOUT, *,
+                trusted: bool = False) -> dict[str, Any]:
+    """执行命令。trusted=True 仅供引擎内部的 git 操作，模型输出一律走白名单。"""
+    check_command(cmd, trusted=trusted)
     started = time.time()
-    try:
-        proc = subprocess.run(
-            cmd, shell=True, cwd=str(root), capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=timeout, env=_minimal_env(),
-        )
-        code = proc.returncode
-        stdout, stderr = proc.stdout or "", proc.stderr or ""
-    except subprocess.TimeoutExpired:
-        code, stdout, stderr = 124, "", f"命令超时（>{timeout}s）已强制终止"
+    contained = False
+    with winjob.JobContainer() as job:
+        try:
+            proc = subprocess.Popen(
+                cmd, shell=True, cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", env=_minimal_env(),
+            )
+        except OSError as e:
+            return {"cmd": cmd, "exit_code": 127, "ok": False, "stdout": "",
+                    "stderr": f"无法启动命令：{e}", "duration_ms": 0, "contained": False}
+        contained = job.adopt(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            code = proc.returncode
+        except subprocess.TimeoutExpired:
+            # 先杀整棵进程树再回收管道，否则孙进程持有句柄会让 communicate 继续阻塞
+            job.terminate(124)
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except Exception:  # noqa: BLE001
+                stdout, stderr = "", ""
+            code = 124
+            stderr = (stderr or "") + f"\n命令超时（>{timeout}s）已强制终止整棵进程树"
     duration = int((time.time() - started) * 1000)
     return {
         "cmd": cmd, "exit_code": code, "ok": code == 0,
-        "stdout": stdout[-MAX_OUTPUT_CHARS:], "stderr": stderr[-MAX_OUTPUT_CHARS:],
-        "duration_ms": duration,
+        "stdout": (stdout or "")[-MAX_OUTPUT_CHARS:], "stderr": (stderr or "")[-MAX_OUTPUT_CHARS:],
+        "duration_ms": duration, "contained": contained,
     }
 
 
 def git_status(root: Path) -> dict[str, Any]:
     if not (root / ".git").exists():
         return {"initialized": False, "branch": "", "changes": []}
-    r = run_command(root, "git status --porcelain=v1 -b", timeout=20)
+    r = run_command(root, "git status --porcelain=v1 -b", timeout=20, trusted=True)
     lines = [ln for ln in (r.get("stdout") or "").splitlines() if ln.strip()]
     branch = lines[0][3:].strip() if lines and lines[0].startswith("##") else ""
     changes = lines[1:]
@@ -160,8 +251,11 @@ def git_status(root: Path) -> dict[str, Any]:
 
 def git_init_and_commit(root: Path, message: str) -> dict[str, Any]:
     if not (root / ".git").exists():
-        r = run_command(root, "git init -q", timeout=20)
+        r = run_command(root, "git init -q", timeout=20, trusted=True)
         if r.get("exit_code") != 0:
             return r
-    run_command(root, "git add -A", timeout=20)
-    return run_command(root, f'git -c user.name=NEXUS -c user.email=nexus@local commit -q -m "{message[:120]}"', timeout=20)
+    run_command(root, "git add -A", timeout=20, trusted=True)
+    safe_msg = message.replace('"', "'").replace("\n", " ")[:120]
+    return run_command(
+        root, f'git -c user.name=NEXUS -c user.email=nexus@local commit -q -m "{safe_msg}"',
+        timeout=20, trusted=True)

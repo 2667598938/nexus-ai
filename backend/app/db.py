@@ -144,6 +144,9 @@ class Task(Base):
     deliverable: Mapped[str] = mapped_column(Text, default="")
     review_note: Mapped[str] = mapped_column(Text, default="")
     locked_by: Mapped[str] = mapped_column(String(40), default="")
+    # v0.5：声明产出路径，用于文件级写锁；wave 是拓扑层号，用于并行调度与画图
+    outputs: Mapped[list[str]] = mapped_column(JSON, default=list)
+    wave: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
@@ -285,12 +288,69 @@ class Checkpoint(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class Span(Base):
+    """全链路追踪的最小单元，形状对齐 OpenTelemetry：trace/span/parent + 起止 + 属性。
+
+    只有 usage_records 时只能看到"花了多少钱"，看不到"时间花在哪、谁在等谁"。
+    瀑布图、返工耗时归因、慢调用定位都依赖这张表。
+    """
+
+    __tablename__ = "spans"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("sp_"))
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    trace_id: Mapped[str] = mapped_column(String(32), index=True)
+    parent_id: Mapped[str] = mapped_column(String(32), default="")
+    kind: Mapped[str] = mapped_column(String(20), default="model")  # task/model/tool/arbiter/meeting
+    name: Mapped[str] = mapped_column(String(200), default="")
+    agent_key: Mapped[str] = mapped_column(String(40), default="")
+    task_id: Mapped[str] = mapped_column(String(32), default="")
+    status: Mapped[str] = mapped_column(String(16), default="ok")  # ok/error
+    started_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    ended_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    attrs: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+    __table_args__ = (Index("ix_spans_project_trace", "project_id", "trace_id"),)
+
+
 engine = create_engine(DB_URL, connect_args={"check_same_thread": False}, future=True)
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False, class_=Session)
 
 
+def _migrate() -> None:
+    """SQLite 轻量迁移：create_all 只建新表，不会给旧表补列。
+
+    用户库里已经有 6 个项目的真实数据，不能靠删库重建来加字段。
+    这里按 PRAGMA 比对缺失列并 ALTER TABLE 补齐，可重复执行。
+    """
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    tables = set(insp.get_table_names())
+    with engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            if table.name not in tables:
+                continue
+            have = {c["name"] for c in insp.get_columns(table.name)}
+            for col in table.columns:
+                if col.name in have:
+                    continue
+                ddl_type = col.type.compile(engine.dialect)
+                default = "NULL"
+                if col.default is not None and getattr(col.default, "is_scalar", False):
+                    val = col.default.arg
+                    default = f"'{val}'" if isinstance(val, str) else str(val)
+                elif str(ddl_type).upper().startswith("JSON"):
+                    default = "'[]'"
+                conn.execute(text(
+                    f'ALTER TABLE {table.name} ADD COLUMN {col.name} {ddl_type} DEFAULT {default}'))
+
+
 def init_db() -> None:
     Base.metadata.create_all(engine)
+    _migrate()
 
 
 def get_db():

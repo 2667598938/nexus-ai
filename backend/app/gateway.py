@@ -126,10 +126,20 @@ class OpenAICompat(BaseProvider):
             # 智谱 GLM-4.x 可以完全关闭思考；GLM-5.x 始终思考，任何关闭写法都会 400
             # （code 1210「该模型始终思考」），只能靠给足 max_tokens 让它思考完再出正文。
             payload["thinking"] = {"type": "disabled"}
+        elif "volces" in low or "/ark" in low:
+            # 豆包方舟 seed-2-1 系列默认开思考，且思考 token 不受 max_tokens 约束：
+            # 实测一次 250 字立场请求 max_tokens=400，实际 completion_tokens=7194，
+            # 单次成本放大 18 倍，预算天花板完全失真。必须显式关思考。
+            payload["thinking"] = {"type": "disabled"}
         started = time.time()
         try:
             async with httpx.AsyncClient(timeout=MAX_CALL_SECONDS) as client:
                 r = await client.post(url, headers=self._headers(), json=payload)
+                # 个别模型不接受 thinking 字段（新模型或第三方兼容端点）。
+                # 这类 400 不是请求写错，去掉该字段原样重试一次即可，不该判失败。
+                if r.status_code == 400 and "thinking" in payload and "thinking" in r.text.lower():
+                    payload.pop("thinking", None)
+                    r = await client.post(url, headers=self._headers(), json=payload)
         except httpx.TimeoutException:
             # httpx 的超时异常 str() 是空的，上层只能看到 "ReadTimeout"。
             # 这里换成可读文案，用户才知道是等太久、等的是谁。

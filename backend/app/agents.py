@@ -9,11 +9,12 @@ import os
 import platform
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from .db import Agent, Decision, MemoryEntry, Message, Project, Task, new_id
+from .db import Agent, Decision, MemoryEntry, Message, Project, Provider, Task, new_id
 from .gateway import BaseProvider, ChatResult, GatewayError, chat_with_retry
+from .retrieval import BM25, extractive_summary
 
 CONTEXT_CHAR_BUDGET = 9000
 
@@ -85,9 +86,10 @@ TEAM_TEMPLATE: list[dict[str, Any]] = [
         "tools": ["files", "shell"],
         "prompt": (
             "你是开发工程师，负责真实产出可运行的文件，而不是给出代码片段建议。\n"
-            "默认输出 JSON：{\"summary\":\"一句话说明\",\"files\":[{\"path\":\"相对路径\",\"content\":\"完整文件内容\"}]}。\n"
+            "默认输出 JSON：{\"summary\":\"一句话说明\",\"files\":[{\"path\":\"相对路径\",\"purpose\":\"作用\",\"estimated_lines\":行数}]}。\n"
             "path 必须是项目工作目录内的相对路径，禁止绝对路径、禁止 .. 穿越、禁止访问项目外文件。\n"
-            "受输出长度限制：代码要精简，单文件控制在 150 行以内，不写注释、不写测试代码、不写示例数据以外的多余功能。\n"
+            "文件长度没有上限：单文件写不完时按分块续写协议继续，不要为了缩短而删功能、写省略号或留 TODO。\n"
+            "代码必须完整可运行，禁止 '...'、'其余略'、'同上' 这类占位。\n"
             "如果被分配测试命令，输出 {\"command\":\"...\",\"expect_exit\":0}。"
         ),
     },
@@ -108,6 +110,8 @@ TEAM_TEMPLATE: list[dict[str, Any]] = [
             "你是独立审查员，与被审查的执行者不是同一个实例，也不参与写代码。\n"
             "你的唯一产出是审查结论，必须基于给定证据（文件内容、测试退出码、实际输出），禁止凭印象通过。\n"
             "输出 JSON：{\"verdict\":\"PASS|FAIL\",\"issues\":[{\"severity\":\"P0|P1|P2|P3\",\"problem\":\"...\",\"evidence\":\"...\",\"fix\":\"...\"}],\"note\":\"...\"}。\n"
+            "evidence 必须可核验：写成 `文件名:行号` 或直接引用文件里的原文片段（用反引号包住）。\n"
+            "系统会拿你的 evidence 回查磁盘文件，查不到的问题会被判为不可核验、不足以驳回。\n"
             "P0/P1 未解决时 verdict 必须是 FAIL。"
         ),
     },
@@ -148,17 +152,38 @@ def frozen_decisions(db: Session, project_id: str, limit: int = 6) -> list[str]:
 
 
 def recall_memory(db: Session, project_id: str, query: str, limit: int = 5) -> list[str]:
+    """BM25 概率检索召回项目记忆。
+
+    旧实现是"命中几个词就加几分"，长文档天然占便宜，且中文按空格切词几乎切不开，
+    实际召回基本等于按时间倒序取前几条。换成 BM25 后有 IDF 与文档长度归一，
+    短而关键的决策不会被长讨论淹没。pinned 记忆给固定权重加成而不是无脑置顶。
+    """
     rows = db.scalars(
-        select(MemoryEntry).where(MemoryEntry.project_id == project_id).order_by(MemoryEntry.created_at.desc()).limit(60)
+        select(MemoryEntry).where(MemoryEntry.project_id == project_id)
+        .order_by(MemoryEntry.created_at.desc()).limit(120)
     ).all()
-    terms = [t for t in (query or "").replace("，", " ").replace("。", " ").split() if len(t) >= 2][:8]
-    scored: list[tuple[int, str]] = []
-    for r in rows:
-        score = sum(1 for t in terms if t in r.content) + (3 if r.pinned else 0)
-        if score:
-            scored.append((score, r.content[:400]))
-    scored.sort(key=lambda x: -x[0])
-    return [c for _, c in scored[:limit]]
+    if not rows:
+        return []
+    docs = [r.content for r in rows]
+    boost = [1.6 if r.pinned else 1.0 for r in rows]
+    hits = BM25(docs).search(query or "", limit=limit, boost=boost)
+    if not hits:
+        # 查询完全没命中时，至少保留置顶决策，避免上下文里一条约束都没有
+        return [r.content[:400] for r in rows if r.pinned][:limit]
+    return [docs[h.index][:400] for h in hits]
+
+
+def vendor_of(db: Session, agent: Agent | None) -> str:
+    """智能体绑定的服务商标识，用于判定交叉审查是否真的跨厂商。"""
+    if not agent or not agent.provider_id:
+        return ""
+    p = db.get(Provider, agent.provider_id)
+    return p.name if p else ""
+
+
+def cross_vendor(db: Session, a: Agent | None, b: Agent | None) -> bool:
+    va, vb = vendor_of(db, a), vendor_of(db, b)
+    return bool(va and vb and va != vb)
 
 
 def recent_messages(db: Session, project_id: str, session_id: str, limit: int = 12) -> list[Message]:
@@ -206,12 +231,22 @@ def build_messages(
 
     budget = CONTEXT_CHAR_BUDGET
     head = "\n\n".join(parts_shared + parts_task)
+    room = max(1200, budget - len(head))
+    # 近期原文占 2/3 预算，剩下的给更早讨论的抽取式摘要。
+    # 旧实现直接丢弃装不下的旧消息，最早的决策往往就是这么消失的。
+    recent_room = int(room * 0.66)
     keep: list[str] = []
+    dropped: list[str] = []
     for line in reversed(convo):
-        if len(head) + sum(len(x) for x in keep) + len(line) > budget:
-            break
-        keep.append(line)
+        if sum(len(x) for x in keep) + len(line) <= recent_room:
+            keep.append(line)
+        else:
+            dropped.append(line)
     convo_block = "\n".join(reversed(keep))
+    if dropped:
+        digest = extractive_summary("\n".join(reversed(dropped)), max_chars=room - len(convo_block))
+        if digest.strip():
+            convo_block = f"（更早讨论的压缩摘要）{digest}\n{convo_block}"
 
     system = agent.system_prompt
     user = head
@@ -232,20 +267,38 @@ async def invoke(
 
 
 def reserve_budget(db: Session, project: Project, ceiling: float) -> float:
-    """调度前预留预算，防止并发请求同时吃掉余额。返回实际预留额。"""
+    """调度前预留预算，防止并发请求同时吃掉余额。返回实际预留额。
+
+    v0.5 起任务可以并行，多个协程持有各自的 Session。先读后写会在 SQLite 上
+    产生竞态：两个协程都读到"余额够"，然后都写入，实际超支。
+    这里改成带条件的原子 UPDATE，由数据库保证只有一个能成功。
+    """
     if project.emergency_stop:
         raise BudgetExceeded("项目已触发紧急停止")
-    if project.spent_usd + project.reserved_usd + ceiling > project.budget_usd + 1e-9:
+    stmt = (
+        update(Project)
+        .where(Project.id == project.id,
+               Project.spent_usd + Project.reserved_usd + ceiling <= Project.budget_usd + 1e-9)
+        .values(reserved_usd=Project.reserved_usd + ceiling)
+    )
+    ok = db.execute(stmt).rowcount
+    db.commit()
+    db.refresh(project)
+    if not ok:
         raise BudgetExceeded(
             f"预算不足：已花 ${project.spent_usd:.4f}，已预留 ${project.reserved_usd:.4f}，"
             f"本次需 ${ceiling:.4f}，上限 ${project.budget_usd:.2f}"
         )
-    project.reserved_usd = round(project.reserved_usd + ceiling, 6)
-    db.commit()
     return ceiling
 
 
 def settle_budget(db: Session, project: Project, reserved: float, actual: float) -> None:
-    project.reserved_usd = round(max(0.0, project.reserved_usd - reserved), 6)
-    project.spent_usd = round(project.spent_usd + actual, 6)
+    stmt = (
+        update(Project)
+        .where(Project.id == project.id)
+        .values(reserved_usd=func.max(0.0, Project.reserved_usd - reserved),
+                spent_usd=Project.spent_usd + actual)
+    )
+    db.execute(stmt)
     db.commit()
+    db.refresh(project)

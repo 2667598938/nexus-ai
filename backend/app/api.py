@@ -11,14 +11,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import engine, tools
-from .agents import TEAM_TEMPLATE, ensure_team
+from . import codegen, dag, engine, tools
+from .agents import TEAM_TEMPLATE, ensure_team, vendor_of, who
 from .config import MAX_TOKENS_DEFAULT, WORKSPACE_DIR, decrypt_secret, encrypt_secret, mask_secret
 from .db import (
     Agent, Approval, Artifact, AuditLog, Checkpoint, Decision, MemoryEntry, Message, Project,
-    Provider, SessionLocal, SessionRow, Task, TaskAttempt, ToolCall, UsageRecord, add_audit, get_db, new_id, now,
+    Provider, SessionLocal, SessionRow, Span, Task, TaskAttempt, ToolCall, UsageRecord,
+    add_audit, get_db, new_id, now,
 )
 from .gateway import build_provider, chat_with_retry
+from .tracing import waterfall
 
 router = APIRouter(prefix="/api")
 
@@ -376,11 +378,12 @@ def project_detail(project_id: str, db: Session = Depends(get_db)):
                     "reserved_usd": p.reserved_usd, "auto_mode": p.auto_mode, "emergency_stop": p.emergency_stop},
         "agents": [{"id": a.id, "key": a.key, "name": a.name, "role": a.role, "model": a.model,
                     "tools": a.tools, "enabled": a.enabled, "calls_used": a.calls_used, "max_calls": a.max_calls,
-                    "provider_id": a.provider_id} for a in agents],
+                    "provider_id": a.provider_id, "vendor": vendor_of(db, a)} for a in agents],
         "tasks": [{"id": t.id, "title": t.title, "goal": t.goal, "status": t.status, "priority": t.priority,
                    "assignee_id": t.assignee_id, "reviewer_id": t.reviewer_id, "deps": t.deps,
                    "acceptance": t.acceptance, "attempts": t.attempts, "max_attempts": t.max_attempts,
-                   "cost_usd": t.cost_usd, "review_note": t.review_note, "deliverable": t.deliverable} for t in tasks],
+                   "cost_usd": t.cost_usd, "review_note": t.review_note, "deliverable": t.deliverable,
+                   "outputs": t.outputs or [], "wave": t.wave or 0} for t in tasks],
         "messages": [{"id": m.id, "session_id": m.session_id, "sender_agent_id": m.sender_agent_id,
                       "sender_name": m.sender_name, "msg_type": m.msg_type, "content": m.content,
                       "model": m.model, "cost_usd": m.cost_usd, "task_id": m.task_id,
@@ -576,6 +579,46 @@ def toolcalls(project_id: str, db: Session = Depends(get_db)):
              "created_at": t.created_at.isoformat()} for t in rows]
 
 
+@router.post("/projects/{project_id}/selfcheck")
+def selfcheck(project_id: str, db: Session = Depends(get_db)):
+    """零成本复核交付物：语法门禁 + 真跑工作区里的测试脚本。不调用任何模型。
+
+    为什么需要它：语法门禁只看语法，`node --check` 通过不代表能跑。
+    真实跑里产出过 1393 行 check.js，语法没问题但运行即 ReferenceError，
+    而当时平台的测试环节只跑了模型临时编的一行 node -e，从没执行这个脚本。
+    用户需要一个不花钱、随时可点的复核入口，直接看产出到底能不能运行。
+    """
+    p = _pid(project_id, db)
+    root = WORKSPACE_DIR / p.id
+    if not root.exists():
+        raise HTTPException(404, "工作区不存在")
+    files = tools.list_files(root, 200)
+    paths = [f["path"] for f in files]
+    syntax = [{"path": x, "ok": ok, "error": msg}
+              for x in paths for ok, msg in [codegen.syntax_check(root, x)]]
+    scripts = [x for x in paths if engine.TEST_SCRIPT_RE.search(x)]
+    runs = []
+    for s in scripts:
+        runner = "python" if s.lower().endswith(".py") else "node"
+        cmd = f'{runner} "{s}"'
+        try:
+            r = tools.run_command(root, cmd, timeout=90)
+            runs.append({"path": s, "cmd": cmd, "exit_code": r["exit_code"], "ok": r["ok"],
+                         "stdout": r["stdout"][-2000:], "stderr": r["stderr"][-1200:],
+                         "duration_ms": r["duration_ms"], "contained": r.get("contained", False)})
+        except tools.ToolError as e:
+            runs.append({"path": s, "cmd": cmd, "exit_code": None, "ok": False,
+                         "stdout": "", "stderr": str(e), "duration_ms": 0, "contained": False})
+    bad_syntax = [x for x in syntax if not x["ok"]]
+    bad_runs = [x for x in runs if not x["ok"]]
+    add_audit(db, p.id, "user", "project.selfcheck",
+              f"文件 {len(paths)}｜语法失败 {len(bad_syntax)}｜脚本 {len(runs)} 失败 {len(bad_runs)}")
+    db.commit()
+    return {"files": len(paths), "syntax": syntax, "runs": runs,
+            "ok": not bad_syntax and not bad_runs,
+            "syntax_failed": len(bad_syntax), "run_failed": len(bad_runs)}
+
+
 @router.get("/projects/{project_id}/costs")
 def costs(project_id: str, limit: int = Query(200, ge=1, le=500), db: Session = Depends(get_db)):
     """每一次模型调用的 token 与金额明细，用来核账。
@@ -638,9 +681,70 @@ def checkpoints(project_id: str, db: Session = Depends(get_db)):
     return [{"id": c.id, "state": c.state, "created_at": c.created_at.isoformat()} for c in rows]
 
 
+@router.get("/projects/{project_id}/dag")
+def project_dag(project_id: str, db: Session = Depends(get_db)):
+    """任务依赖图：分层、环检测结果、连线，供前端拓扑视图直接渲染。"""
+    _pid(project_id, db)
+    tasks = db.scalars(select(Task).where(Task.project_id == project_id).order_by(Task.created_at)).all()
+    g = dag.build_graph(list(tasks))
+    agents = {a.id: a for a in db.scalars(select(Agent).where(Agent.project_id == project_id)).all()}
+    for n in g["nodes"]:
+        a = agents.get(n["assignee_id"])
+        n["assignee_key"] = a.key if a else ""
+        n["assignee_role"] = who(a) if a else ""
+    return g
+
+
+@router.get("/projects/{project_id}/traces")
+def project_traces(project_id: str, limit: int = Query(400, ge=1, le=2000),
+                   db: Session = Depends(get_db)):
+    """调用瀑布：每个 span 的相对起点、耗时、层级、token 与成本。"""
+    _pid(project_id, db)
+    rows = db.scalars(select(Span).where(Span.project_id == project_id)
+                      .order_by(Span.started_ms.desc()).limit(limit)).all()
+    data = waterfall(list(rows))
+    data["by_kind"] = {}
+    for s in data["spans"]:
+        d = data["by_kind"].setdefault(s["kind"], {"count": 0, "ms": 0.0, "cost": 0.0, "tokens": 0})
+        d["count"] += 1
+        d["ms"] += s["duration_ms"]
+        d["cost"] += s["cost_usd"]
+        d["tokens"] += s["tokens"]
+    return data
+
+
+@router.get("/projects/{project_id}/versions")
+def file_versions(project_id: str, path: str = Query(...), db: Session = Depends(get_db)):
+    _pid(project_id, db)
+    rows = db.scalars(select(Artifact).where(Artifact.project_id == project_id, Artifact.path == path)
+                      .order_by(Artifact.version)).all()
+    return [{"version": a.version, "size": a.size, "sha256": a.sha256[:12],
+             "task_id": a.task_id, "created_at": a.created_at.isoformat()} for a in rows]
+
+
+@router.get("/projects/{project_id}/diff")
+def file_diff(project_id: str, path: str = Query(...), vfrom: int = Query(0), vto: int = Query(0),
+              db: Session = Depends(get_db)):
+    """取同一文件的两个版本全文，差异计算交给前端（Myers 算法在 diff.ts）。
+
+    返工到底改了什么，是这个平台最该被看见的东西；只给"版本 2"列表等于没给。
+    """
+    _pid(project_id, db)
+    rows = db.scalars(select(Artifact).where(Artifact.project_id == project_id, Artifact.path == path)
+                      .order_by(Artifact.version)).all()
+    if len(rows) < 1:
+        raise HTTPException(404, "这个文件还没有任何版本")
+    a = next((r for r in rows if r.version == vfrom), rows[-2] if len(rows) > 1 else rows[0])
+    b = next((r for r in rows if r.version == vto), rows[-1])
+    return {"path": path,
+            "from": {"version": a.version, "content": a.content, "created_at": a.created_at.isoformat()},
+            "to": {"version": b.version, "content": b.content, "created_at": b.created_at.isoformat()},
+            "versions": [r.version for r in rows]}
+
+
 @router.get("/health")
 def health():
-    return {"ok": True, "name": "nexus", "version": "0.1.0"}
+    return {"ok": True, "name": "nexus", "version": "0.5.0"}
 
 
 @router.get("/meta")

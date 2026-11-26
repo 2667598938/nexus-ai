@@ -1,6 +1,7 @@
 <script setup>
-import { ref, computed } from "vue";
+import { ref, computed, watch, onMounted, onUpdated, nextTick } from "vue";
 import { agentColor, agentRole, agentShort, roleChar } from "../theme";
+import { HeightCache, windowRange } from "../algo/virtual";
 
 const props = defineProps({
   messages: { type: Array, default: () => [] },
@@ -70,12 +71,22 @@ function tryJson(s) {
 }
 function shape(m) {
   const j = tryJson(m.content);
-  if (!j) return { kind: "text" };
+  if (!j) {
+    // 分块续写被 token 上限切断时 JSON 不完整，解析必失败。
+    // 不能因此把几千字带 \n 转义的原文直接铺在消息流里——那是一堵读不了的字墙。
+    const raw = (m.content || "").trim();
+    const pm = raw.match(/^\{\s*"path"\s*:\s*"([^"]+)"/);
+    if (pm) return { kind: "partial", j: { path: pm[1], chars: raw.length } };
+    return { kind: "text" };
+  }
   if (Array.isArray(j.files)) return { kind: "files", j };
+  // 0.5.0 的分块续写协议：每轮只交付一个文件 {path, content, done}
+  if (j.path && typeof j.content === "string") {
+    return { kind: "files", j: { files: [{ path: j.path, content: j.content }], summary: j.summary || "" } };
+  }
   if (j.command) return { kind: "cmd", j };
   if (j.verdict) return { kind: "review", j };
   if (Array.isArray(j.tasks)) return { kind: "plan", j };
-  if (j.summary && Array.isArray(j.files)) return { kind: "files", j };
   if (j.summary) return { kind: "files", j };
   return { kind: "text", pretty: JSON.stringify(j, null, 2) };
 }
@@ -90,6 +101,9 @@ function toggle(id) {
 function sizeLabel(c) {
   return (c || "").length + " 字符";
 }
+function lineCount(c) {
+  return (c || "").split("\n").length;
+}
 
 // 同一成员连续交付单文件时，逐条渲染会刷出七八张一样的卡片。
 // 相邻、同发送者、都是 files 型 → 并成一张，文件累加。
@@ -100,7 +114,12 @@ const blocks = computed(() => {
     const files = s.kind === "files" ? (s.j.files || []) : [];
     const prev = out[out.length - 1];
     if (s.kind === "files" && prev && prev.kind === "files" && prev.agent === m.sender_agent_id) {
-      prev.files.push(...files);
+      // 分块续写会对同一个 path 连发多条。按路径合并内容，而不是列出一串同名文件。
+      for (const f of files) {
+        const hit = prev.files.find((x) => x.path === f.path);
+        if (hit) hit.content = (hit.content || "") + (f.content || "");
+        else prev.files.push(f);
+      }
       prev.merged += 1;
       prev.tokens += m.tokens || 0;
       prev.cost += m.cost_usd || 0;
@@ -117,11 +136,79 @@ const blocks = computed(() => {
   return out;
 });
 
+/* ---------- 虚拟滚动 ----------
+   消息卡高度差异极大，固定估算会让滚动条乱跳，所以用动态高度缓存 + 二分定位。
+   少于 80 条时直接全量渲染：此时虚拟化收益为负，还徒增测量误差。 */
+const VIRTUAL_THRESHOLD = 80;
+const scroller = ref(null);
+const cache = new HeightCache(150);
+const scrollTop = ref(0);
+const viewport = ref(700);
+const tick = ref(0);
+const stick = ref(true);
+const itemEls = new Map();
+
+const virtualOn = computed(() => blocks.value.length > VIRTUAL_THRESHOLD);
+const win = computed(() => {
+  tick.value; // 依赖测量版本号，回填高度后重算窗口
+  if (!virtualOn.value) return { start: 0, end: blocks.value.length, padTop: 0, padBottom: 0 };
+  return windowRange(cache, scrollTop.value, viewport.value, blocks.value.length);
+});
+const visible = computed(() => {
+  const w = win.value;
+  return blocks.value.slice(w.start, w.end).map((b, i) => ({ b, idx: w.start + i }));
+});
+
+function setItem(el, idx) {
+  if (el) itemEls.set(idx, el);
+  else itemEls.delete(idx);
+}
+function measure() {
+  let changed = false;
+  itemEls.forEach((el, idx) => {
+    // 卡片有 8px 外边距，getBoundingClientRect 不含它，必须补上否则偏移会累积漂移
+    const h = el.getBoundingClientRect().height + 8;
+    if (h > 0 && Math.abs((cache.offsetOf(idx + 1) - cache.offsetOf(idx)) - h) > 1) {
+      cache.set(idx, h);
+      changed = true;
+    }
+  });
+  if (changed) tick.value++;
+}
+function onScroll() {
+  const el = scroller.value;
+  if (!el) return;
+  scrollTop.value = el.scrollTop;
+  viewport.value = el.clientHeight;
+  stick.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+}
+function toBottom(smooth = false) {
+  nextTick(() => {
+    const el = scroller.value;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    stick.value = true;
+  });
+}
+
+watch(() => blocks.value.length, (n) => {
+  cache.setCount(n);
+  tick.value++;
+  if (stick.value) toBottom();
+});
+onMounted(() => {
+  cache.setCount(blocks.value.length);
+  if (scroller.value) viewport.value = scroller.value.clientHeight;
+  toBottom();
+});
+onUpdated(() => { measure(); });
+
 const canSend = computed(() => text.value.trim().length > 0);
 function send() {
   if (!canSend.value) return;
   emit("say", text.value);
   text.value = "";
+  stick.value = true;
 }
 function mention(a) {
   text.value = (text.value ? text.value + " " : "") + "@" + agentShort(a) + " ";
@@ -129,14 +216,17 @@ function mention(a) {
 </script>
 
 <template>
-  <div class="meeting">
+  <div class="meeting" ref="scroller" @scroll.passive="onScroll">
     <div class="meeting-inner">
       <div v-if="!blocks.length" class="empty" style="padding:64px 0 40px">
         <div style="font-size:12px;color:var(--muted)">还没有讨论记录</div>
         <div style="margin-top:6px">点右上角「启动」后，团队先开会，再动手</div>
       </div>
 
-      <div v-for="b in blocks" :key="b.id" class="msg"
+      <div v-if="virtualOn && win.padTop" :style="{ height: win.padTop + 'px' }"></div>
+
+      <div v-for="{ b, idx } in visible" :key="b.id" class="msg"
+           :ref="(el) => setItem(el, idx)"
            :class="[isUser(b.m) ? 'user' : b.kind]"
            :style="isUser(b.m) ? {} : { '--agent': colorOf(b.m) }">
 
@@ -179,9 +269,22 @@ function mention(a) {
                   <span style="color:var(--ok)">＋</span>
                   <span class="fn">{{ f.path }}</span>
                   <span v-if="f.purpose" class="purpose">{{ f.purpose }}</span>
-                  <span class="sz" v-if="f.content">{{ sizeLabel(f.content) }}</span>
+                  <span class="sz" v-if="f.content">{{ lineCount(f.content) }} 行 · {{ sizeLabel(f.content) }}</span>
                 </div>
                 <div v-if="!b.files.length" class="pay-body">本次没有文件产出</div>
+              </div>
+            </template>
+
+            <template v-else-if="b.kind === 'partial'">
+              <div class="pay">
+                <div class="pay-head">
+                  <span class="badge">续写中</span>
+                  <span class="fn">{{ b.j.path }}</span>
+                  <span class="spacer" style="flex:1"></span>
+                  <span style="font-family:var(--mono);font-size:10px;color:var(--faint)">
+                    本块 {{ b.j.chars }} 字符 · 输出达上限，从断点继续
+                  </span>
+                </div>
               </div>
             </template>
 
@@ -246,6 +349,8 @@ function mention(a) {
         </template>
       </div>
 
+      <div v-if="virtualOn && win.padBottom" :style="{ height: win.padBottom + 'px' }"></div>
+
       <div v-if="running" class="msg heartbeat">
         <div class="ava" style="background:#232b39;color:#8b95a8">··</div>
         <div class="body">
@@ -254,6 +359,8 @@ function mention(a) {
         </div>
       </div>
     </div>
+
+    <button v-if="virtualOn && !stick" class="jump-latest" @click="toBottom(true)">回到最新 ↓</button>
   </div>
 
   <div class="composer">
@@ -262,6 +369,7 @@ function mention(a) {
                 @keydown.enter.exact.prevent="send"></textarea>
       <div class="composer-bar">
         <span class="hint">Enter 发送</span>
+        <span v-if="virtualOn" class="hint">虚拟滚动 {{ visible.length }}/{{ blocks.length }}</span>
         <span class="spacer"></span>
         <button v-for="a in agents.slice(0, 6)" :key="a.id" class="ghost sm"
                 :title="'@' + agentRole(a)" @click="mention(a)">@{{ agentShort(a) }}</button>

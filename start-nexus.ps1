@@ -2,6 +2,8 @@
 # 作用：检查后端是否在跑 → 没跑就启动（后台隐藏窗口、日志落 data\）→ 等就绪 → 打开浏览器
 # 双击「启动NEXUS.cmd」即可，不需要命令行
 
+param([switch]$NoBrowser)
+
 $ErrorActionPreference = "Stop"
 $root    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $py      = Join-Path $root ".venv\Scripts\python.exe"
@@ -35,8 +37,10 @@ if (-not (Test-Up)) {
 
 if (Test-Up) {
     Write-Host "已就绪：$url" -ForegroundColor Green
-    Start-Process $url
-    Start-Sleep -Seconds 2
+    if (-not $NoBrowser) {
+        Start-Process $url
+        Start-Sleep -Seconds 2
+    }
 } else {
     Write-Host "启动失败。错误日志：" -ForegroundColor Red
     if (Test-Path $err) { Get-Content $err -Tail 20 }
