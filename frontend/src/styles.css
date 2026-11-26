@@ -434,6 +434,11 @@ pre.code {
 .input:focus { border-color: #3f4a66; }
 .input.num { max-width: 108px; font-family: var(--mono); }
 .model-row { display: flex; gap: 6px; margin-bottom: 5px; }
+.free-box {
+  display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto;
+  font-size: 10.5px; color: var(--faint); white-space: nowrap;
+}
+.free-box input { width: 13px; height: 13px; accent-color: var(--accent); }
 .add-foot { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
 .faint { color: var(--faint); font-size: 10.5px; }
 

@@ -115,10 +115,16 @@ class OpenAICompat(BaseProvider):
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
-        # DeepSeek 的 flash / v4-pro 默认开思考，8000 token 全被 reasoning_content 吃掉，
-        # 正文是空字符串、finish_reason=length——表现就是"输出被截断"，其实是没写。
-        # 写代码不需要这类长思考，直接关掉。
-        if "deepseek" in (self.base_url or "").lower():
+        # 思考型模型（DeepSeek flash/v4-pro、智谱 GLM-4.5/5 系列）默认开思考，
+        # 小额度请求会被 reasoning_content 全部吃掉，正文空、finish_reason=length，
+        # 表现像"输出被截断"，其实是没写。写代码不需要这类长思考，统一压到最低。
+        low = (self.base_url or "").lower()
+        model_low = str(model).lower()
+        if "deepseek" in low:
+            payload["thinking"] = {"type": "disabled"}
+        elif "bigmodel" in low and not model_low.startswith("glm-5"):
+            # 智谱 GLM-4.x 可以完全关闭思考；GLM-5.x 始终思考，任何关闭写法都会 400
+            # （code 1210「该模型始终思考」），只能靠给足 max_tokens 让它思考完再出正文。
             payload["thinking"] = {"type": "disabled"}
         started = time.time()
         try:

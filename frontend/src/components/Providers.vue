@@ -68,7 +68,7 @@ const PRESETS = [
 
 const blank = () => ({
   name: "", kind: "openai", base_url: "", api_key: "", enabled: true,
-  models: [{ name: "", in: "", out: "" }],
+  models: [{ name: "", in: "", out: "", free: false }],
 });
 const form = ref(blank());
 const saving = ref(false);
@@ -103,11 +103,11 @@ function applyPreset(p) {
   form.value.name = p.name;
   form.value.kind = p.kind;
   form.value.base_url = p.base_url;
-  const ms = (p.models || []).map((n) => ({ name: n, in: "", out: "" }));
-  form.value.models = ms.length ? ms : [{ name: "", in: "", out: "" }];
+  const ms = (p.models || []).map((n) => ({ name: n, in: "", out: "", free: false }));
+  form.value.models = ms.length ? ms : [{ name: "", in: "", out: "", free: false }];
   msg.value = p.hint || `已填入 ${p.label} 的地址与协议`;
 }
-function addModelRow() { form.value.models.push({ name: "", in: "", out: "" }); }
+function addModelRow() { form.value.models.push({ name: "", in: "", out: "", free: false }); }
 function delModelRow(i) { form.value.models.splice(i, 1); }
 
 const formValid = computed(() =>
@@ -121,6 +121,7 @@ function buildModels() {
     const n = m.name.trim();
     if (!n) continue;
     out[n] = { in: Number(m.in || 0), out: Number(m.out || 0) };
+    if (m.free) out[n].free = true;
   }
   return out;
 }
@@ -210,7 +211,7 @@ function priceLabel(v) { return v ? `$${v}/M` : "$0"; }
             <span class="prov-models">
               <span v-for="[name, price] in modelList(p)" :key="name" class="model-chip">
                 {{ name }}
-                <i>{{ priceLabel(price.in) }} / {{ priceLabel(price.out) }}</i>
+                <i>{{ price.free ? "免费" : priceLabel(price.in) + " / " + priceLabel(price.out) }}</i>
               </span>
               <span v-if="!modelList(p).length" class="faint">未配置模型</span>
             </span>
@@ -270,6 +271,9 @@ function priceLabel(v) { return v ? `$${v}/M` : "$0"; }
           <input v-model="m.name" class="input" placeholder="模型名，不确定就先保存再点「拉取模型」" />
           <input v-model="m.in" class="input num" placeholder="输入价" />
           <input v-model="m.out" class="input num" placeholder="输出价" />
+          <label class="free-box" title="该模型官方免费：勾上后 0 价是真实价格，允许绑进团队">
+            <input type="checkbox" v-model="m.free" />免费
+          </label>
           <button class="sm ghost" @click="delModelRow(i)">×</button>
         </div>
         <button class="sm" @click="addModelRow">+ 再加一个模型</button>

@@ -163,8 +163,11 @@ async def test_provider(provider_id: str, body: TestIn | None = None, db: Sessio
            "api_key": decrypt_secret(p.api_key_enc), "models": p.models}
     try:
         prov = build_provider(cfg)
+        # 始终思考的模型（智谱 GLM-5 系列）连"只回复 OK"都要先想几百 token，
+        # 给 48 token 会把额度全用在推理上、正文为空，看起来像模型坏了。
+        budget = 512 if "glm-5" in model.lower() else 48
         res = await chat_with_retry(prov, [{"role": "user", "content": "只回复 OK 两个字符"}], model,
-                                    max_tokens=16, retries=1)
+                                    max_tokens=budget, retries=1)
         return {"ok": True, "reply": res.text[:60], "latency_ms": res.latency_ms, "model": model}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": str(e)[:300], "model": model}
@@ -221,6 +224,9 @@ def _assert_priced(prov: Provider, model: str) -> None:
     if prov.kind == "mock":
         return
     price = (prov.models or {}).get(model) or {}
+    if price.get("free"):
+        # 官方免费模型单价就是 0，这时 0 不是"没填"，是真实价格，不能拦。
+        return
     if not (float(price.get("in") or 0.0) or float(price.get("out") or 0.0)):
         raise HTTPException(
             400,
