@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed } from "vue";
-import { agentColor } from "../theme";
+import { agentColor, agentRole, agentShort, roleChar } from "../theme";
 
 const props = defineProps({
   messages: { type: Array, default: () => [] },
@@ -20,6 +20,14 @@ const TYPE_LABEL = {
 
 function agentOf(m) {
   return props.agents.find((a) => a.id === m.sender_agent_id) || null;
+}
+function whoOf(m) {
+  const a = agentOf(m);
+  return a ? agentRole(a) : (m.sender_name || "成员");
+}
+function whoChar(m) {
+  const a = agentOf(m);
+  return a ? roleChar(a) : (m.sender_name || "?")[0];
 }
 function isUser(m) {
   return m.sender_agent_id === "user" || m.sender_name === "你";
@@ -116,7 +124,7 @@ function send() {
   text.value = "";
 }
 function mention(a) {
-  text.value = (text.value ? text.value + " " : "") + "@" + a.name + " ";
+  text.value = (text.value ? text.value + " " : "") + "@" + agentShort(a) + " ";
 }
 </script>
 
@@ -145,12 +153,11 @@ function mention(a) {
         <!-- AI 成员：带身份色条的消息卡 -->
         <template v-else>
           <div class="ava" :style="{ background: colorOf(b.m) }">
-            {{ (b.m.sender_name || "?").slice(-1) }}
+            {{ whoChar(b.m) }}
           </div>
           <div class="body">
             <div class="head">
-              <span class="who">{{ b.m.sender_name }}</span>
-              <span v-if="agentOf(b.m)" class="role">{{ agentOf(b.m).role }}</span>
+              <span class="who">{{ whoOf(b.m) }}</span>
               <span class="type" :class="'type-' + (b.m.msg_type || 'status_update')">
                 {{ TYPE_LABEL[b.m.msg_type] || b.m.msg_type }}
               </span>
@@ -256,7 +263,8 @@ function mention(a) {
       <div class="composer-bar">
         <span class="hint">Enter 发送</span>
         <span class="spacer"></span>
-        <button v-for="a in agents.slice(0, 6)" :key="a.id" class="ghost sm" @click="mention(a)">@{{ a.name }}</button>
+        <button v-for="a in agents.slice(0, 6)" :key="a.id" class="ghost sm"
+                :title="'@' + agentRole(a)" @click="mention(a)">@{{ agentShort(a) }}</button>
         <button class="primary sm" :disabled="!canSend" @click="send">发送</button>
       </div>
     </div>

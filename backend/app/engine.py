@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from . import tools
 from .agents import (
     TEAM_TEMPLATE, BudgetExceeded, build_messages, ensure_team, get_agent, invoke, recall_memory,
-    reserve_budget, settle_budget,
+    reserve_budget, settle_budget, who,
 )
 from .config import MAX_AUTO_CALLS, MAX_TOKENS_DEFAULT, WORKSPACE_DIR, decrypt_secret
 from .db import (
@@ -90,14 +90,14 @@ def parse_json_loose(text: str) -> dict[str, Any] | None:
 def provider_for(db: Session, agent: Agent) -> tuple[Any, Provider, str]:
     p = db.get(Provider, agent.provider_id)
     if not p:
-        raise RuntimeError(f"智能体 {agent.name} 未绑定模型服务商")
+        raise RuntimeError(f"智能体「{who(agent)}」未绑定模型服务商")
     cfg = {
         "name": p.name, "kind": p.kind, "base_url": p.base_url,
         "api_key": decrypt_secret(p.api_key_enc), "models": p.models or {},
     }
     model = agent.model or next(iter((p.models or {}).keys()), "")
     if not model:
-        raise RuntimeError(f"智能体 {agent.name} 没有可用模型")
+        raise RuntimeError(f"智能体「{who(agent)}」没有可用模型")
     return build_provider(cfg), p, model
 
 
@@ -220,7 +220,7 @@ async def meeting_and_plan(project_id: str) -> None:
                 bus.publish(project_id, {"type": "agent:error", "agent": a.name, "error": err})
 
         # 2) 交叉质疑：每人看到其他人的立场，必须点名反驳
-        digest = "\n".join(f"{r[0].name}：{r[1].text[:400]}" for r in results if r[1])
+        digest = "\n".join(f"{who(r[0])}：{r[1].text[:400]}" for r in results if r[1])
         for a in targets:
             msgs = build_messages(db, project, a, purpose="challenge",
                                   extra=f"【其他成员立场】\n{digest}",
@@ -233,8 +233,9 @@ async def meeting_and_plan(project_id: str) -> None:
         # 3) 负责人裁决并冻结决策
         lead = agents.get("lead")
         if lead:
+            name_map = {a.name: who(a) for a in agents.values()}
             summary = "\n".join(
-                f"{m.sender_name}（{m.msg_type}）：{m.content[:300]}"
+                f"{name_map.get(m.sender_name, m.sender_name)}（{m.msg_type}）：{m.content[:300]}"
                 for m in db.scalars(select(Message).where(Message.session_id == sid).order_by(Message.created_at)).all()
             )
             msgs = build_messages(db, project, lead, purpose="decide", extra=f"【完整会议记录】\n{summary}",
@@ -243,7 +244,7 @@ async def meeting_and_plan(project_id: str) -> None:
             d = Decision(
                 project_id=project_id, code=f"D-{len(db.scalars(select(Decision).where(Decision.project_id == project_id)).all()) + 1:03d}",
                 topic="需求范围与技术方案", evidence=summary[:3000], rationale=res.text,
-                status="frozen", approver=lead.name,
+                status="frozen", approver=who(lead),
             )
             db.add(d)
             db.add(MemoryEntry(project_id=project_id, scope="team", content=f"冻结决策：{res.text[:800]}", source=sid, pinned=True))

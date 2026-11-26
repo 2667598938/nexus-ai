@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from "vue";
-import { agentFor, STATUS_TEXT } from "../theme";
+import { agentFor, agentRole, STATUS_TEXT } from "../theme";
 
 const props = defineProps({
   tasks: { type: Array, default: () => [] },
@@ -17,11 +17,11 @@ const cols = computed(() => [
 
 function owner(t) {
   const a = agentFor(props.agents, t.assignee_id);
-  return a ? a.name : "未分配";
+  return a ? agentRole(a) : "未分配";
 }
 function review(t) {
   const a = agentFor(props.agents, t.reviewer_id);
-  return a ? a.name : "无";
+  return a ? agentRole(a) : "无";
 }
 function stClass(s) {
   return { COMPLETED: "ok", RUNNING: "warn", REWORK: "bad", FAILED: "bad", READY: "" , PENDING: ""}[s] || "";

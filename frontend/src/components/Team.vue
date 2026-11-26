@@ -1,6 +1,8 @@
 <script setup>
 import { ref, computed, watch } from "vue";
 
+import { agentRole } from "../theme";
+
 const props = defineProps({
   project: { type: Object, default: null },
   agents: { type: Array, default: () => [] },
@@ -48,7 +50,7 @@ const distinct = computed(() => new Set(rows.value.map((r) => r.provider_id)).si
 
 function save() {
   const missing = rows.value.filter((r) => !r.provider_id || !r.model);
-  if (missing.length) { msg.value = "还有角色没选服务商或模型：" + missing.map((m) => m.name).join("、"); return; }
+  if (missing.length) { msg.value = "还有角色没选服务商或模型：" + missing.map((m) => agentRole(m)).join("、"); return; }
   msg.value = "";
   emit("save", rows.value.map(({ key, provider_id, model }) => ({ key, provider_id, model })));
 }
@@ -87,8 +89,7 @@ function save() {
         </div>
         <div v-for="r in rows" :key="r.key" class="team-row">
           <div class="team-role">
-            <b>{{ r.name }}</b>
-            <span>{{ r.role }}</span>
+            <b>{{ agentRole(r) }}</b>
           </div>
           <select class="input" v-model="r.provider_id" @change="onProviderChange(r)">
             <option value="" disabled>选择服务商</option>

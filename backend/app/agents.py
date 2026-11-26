@@ -17,6 +17,22 @@ from .gateway import BaseProvider, ChatResult, GatewayError, chat_with_retry
 
 CONTEXT_CHAR_BUDGET = 9000
 
+# 对使用者和模型都只说职责，不说人名 —— "林岚"这种代号对判断没有信息量。
+ROLE_CN = {
+    "lead": "项目主控",
+    "pm": "产品经理",
+    "arch": "技术架构师",
+    "dev": "开发工程师",
+    "test": "测试工程师",
+    "reviewer": "独立质量审查员",
+}
+
+
+def who(agent: Agent | None) -> str:
+    if not agent:
+        return "成员"
+    return ROLE_CN.get(getattr(agent, "key", ""), "") or getattr(agent, "role", "") or getattr(agent, "name", "") or "成员"
+
 # 真实模型不知道自己在哪台机器上跑。不显式告诉它，它会写出 grep、ls、sed 这类
 # Unix 命令，在本机 Windows 上必然失败，然后被审查判 FAIL —— 这是实测踩到的坑。
 _IS_WINDOWS = os.name == "nt"
@@ -183,7 +199,10 @@ def build_messages(
 
     # 私有上下文：本会话中最近的对话，按预算从旧到新裁剪
     recent = recent_messages(db, project.id, session_id) if session_id else []
-    convo: list[str] = [f"{m.sender_name}（{m.msg_type}）：{m.content[:500]}" for m in recent]
+    name_map = {a.name: who(a) for a in db.scalars(select(Agent).where(Agent.project_id == project.id)).all()}
+    convo: list[str] = [
+        f"{name_map.get(m.sender_name, m.sender_name)}（{m.msg_type}）：{m.content[:500]}" for m in recent
+    ]
 
     budget = CONTEXT_CHAR_BUDGET
     head = "\n\n".join(parts_shared + parts_task)

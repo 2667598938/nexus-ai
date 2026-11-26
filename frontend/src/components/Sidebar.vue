@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from "vue";
-import { agentColor, PROJECT_STATUS } from "../theme";
+import { agentColor, PROJECT_STATUS, agentRole, roleChar } from "../theme";
 
 const props = defineProps({
   projects: { type: Array, default: () => [] },
@@ -38,9 +38,9 @@ function pctOf(p) {
     <div class="side-label"><span>AI 研发团队</span><span>{{ agents.length }}</span></div>
     <div v-for="a in agents" :key="a.id" class="member">
       <span class="avatar" :style="{ background: agentColor(a), width: '16px', height: '16px', fontSize: '9px' }">
-        {{ a.name.slice(-1) }}
+        {{ roleChar(a) }}
       </span>
-      <span class="nm">{{ a.name }}</span>
+      <span class="nm">{{ agentRole(a) }}</span>
       <span class="md" :title="a.role + ' · ' + a.model">{{ a.model }}</span>
     </div>
     <div v-if="!agents.length" class="empty">团队尚未创建</div>
