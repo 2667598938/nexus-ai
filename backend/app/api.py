@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import codegen, dag, engine, tools
+from . import codegen, dag, engine, registry, team, tools
 from .agents import TEAM_TEMPLATE, ensure_team, vendor_of, who
 from .config import APP_VERSION, MAX_TOKENS_DEFAULT, WORKSPACE_DIR, decrypt_secret, encrypt_secret, mask_secret
 from .db import (
@@ -66,6 +67,31 @@ class ProjectIn(BaseModel):
     provider_ids: list[str] = Field(default_factory=list)
     team: list[TeamAssignment] = Field(default_factory=list)
     auto_mode: bool = True
+    # v0.6：留空＝按目标自动推断领域并动态组建；显式传 software 可沿用旧六角色
+    kind: str = ""
+    dynamic_team: bool = True
+
+
+class AgentIn(BaseModel):
+    role_key: str
+    label: str
+    capabilities: list[str] = Field(default_factory=list)
+    charter: str
+    tools: list[str] = Field(default_factory=list)
+    io_contract: str = ""
+    acceptance: str = ""
+    provider_id: str = ""
+    model: str = ""
+
+
+def _specs_for(body: "ProjectIn", db: Session) -> list[dict[str, Any]] | None:
+    """决定用哪套角色规格。dynamic_team=False 时回落旧六角色模板。"""
+    if not body.dynamic_team:
+        return None
+    plan = team.plan_team(body.brief, body.kind or None)
+    if not plan["valid"]:
+        raise HTTPException(400, "团队组建未通过硬约束：" + "；".join(plan["errors"]))
+    return plan["templates"]
 
 
 class SayIn(BaseModel):
@@ -249,15 +275,19 @@ def create_project(body: ProjectIn, db: Session = Depends(get_db)):
                 budget_usd=max(0.0001, body.budget_usd), status="draft", auto_mode=body.auto_mode)
     db.add(p)
     db.flush()
-    agents = ensure_team(db, p, pids)
-    # 分配模型：优先 provider 中与该角色 key 匹配的模型
-    for a in agents:
+    agents = ensure_team(db, p, pids, specs=_specs_for(body, db))
+    # 分配模型：优先 provider 中与该角色 key 匹配的模型。
+    # 此前这里用 TEAM_TEMPLATE.index(...) 定位序号，遇到动态角色会 StopIteration 直接崩。
+    for i, a in enumerate(agents):
         prov = db.get(Provider, a.provider_id)
         models = list((prov.models or {}).keys()) if prov else []
         if not models:
             continue
         exact = [m for m in models if m.lower().endswith(a.key) or m.lower() == a.key]
-        a.model = exact[0] if exact else models[TEAM_TEMPLATE.index(next(s for s in TEAM_TEMPLATE if s["key"] == a.key)) % len(models)]
+        # 再按能力匹配槽位：文献研究员必须拿到 research 槽，不能按序号轮询乱分。
+        by_cap = [m for m in models
+                  if any(c in m.lower() for c in registry.caps_of(a))]
+        a.model = (exact or by_cap or [models[i % len(models)]])[0]
     # 用户在创建时显式指定的「角色 → 服务商/模型」覆盖自动分配
     for asg in body.team:
         a = next((x for x in agents if x.key == asg.key), None)
@@ -300,6 +330,113 @@ def set_team(project_id: str, body: TeamIn, db: Session = Depends(get_db)):
         add_audit(db, p.id, "user", "team.rebind", "；".join(changed)[:1000])
         db.commit()
     return {"ok": True, "changed": changed, "running": p.status == "running"}
+
+
+# ---------- v0.6 能力注册中心与动态团队 ----------
+
+@router.get("/registry/capabilities")
+def registry_caps():
+    """引擎调度依据的能力枚举。角色名任意，能力必须在这里。"""
+    return {"capabilities": sorted(registry.CAPABILITIES),
+            "producing": sorted(registry.PRODUCING),
+            "max_team_size": registry.MAX_TEAM_SIZE}
+
+
+@router.get("/registry/roles")
+def registry_roles(kind: str = ""):
+    """跨领域角色库。这只是候选目录，不是固定团队。"""
+    kinds = [kind] if kind else list(registry.ROLE_LIBRARY.keys())
+    return {"kinds": list(registry.ROLE_LIBRARY.keys()),
+            "roles": {k: registry.library_for(k) for k in kinds}}
+
+
+@router.post("/projects/{project_id}/team/preview")
+def team_preview(project_id: str, kind: str = "", db: Session = Depends(get_db)):
+    """零成本预演动态组建：给出领域判定、得分、入选成员与被剔除理由。不调用模型。"""
+    p = _pid(project_id, db)
+    plan = team.plan_team(p.brief, kind or None)
+    plan["current"] = [{"key": a.key, "role": a.role,
+                        "capabilities": sorted(registry.caps_of(a))}
+                       for a in db.scalars(select(Agent).where(Agent.project_id == p.id)).all()]
+    return plan
+
+
+@router.post("/projects/{project_id}/agents")
+def add_agent(project_id: str, body: AgentIn, db: Session = Depends(get_db)):
+    """动态新增智能体。必须声明职责边界与有效能力，否则拒绝——防止堆砌无意义成员。"""
+    p = _pid(project_id, db)
+    if p.status == "running":
+        raise HTTPException(400, "项目正在运行，先暂停再改团队，避免任务分派到不存在的成员")
+    key = re.sub(r"[^a-z0-9_]", "", body.role_key.strip().lower())[:40]
+    if not key:
+        raise HTTPException(400, "role_key 只能用小写字母、数字与下划线")
+    if db.scalars(select(Agent).where(Agent.project_id == p.id, Agent.key == key)).first():
+        raise HTTPException(400, f"角色 {key} 已存在")
+    caps = [c for c in body.capabilities if c in registry.CAPABILITIES]
+    if not caps:
+        raise HTTPException(400, f"必须声明至少一项有效能力：{sorted(registry.CAPABILITIES)}")
+    if not body.charter.strip():
+        raise HTTPException(400, "必须写明职责边界，否则该成员没有存在意义")
+    if registry.CAP_CHAIR in caps and db.scalars(
+            select(Agent).where(Agent.project_id == p.id)).all():
+        existing = db.scalars(select(Agent).where(Agent.project_id == p.id)).all()
+        if any(registry.has(a, registry.CAP_CHAIR) for a in existing):
+            raise HTTPException(400, "已有主持成员，一个项目只能有一名主持")
+
+    prov = db.get(Provider, body.provider_id) if body.provider_id else None
+    if prov is None:
+        prov = db.scalars(select(Provider).where(Provider.enabled == True)).first()  # noqa: E712
+    if prov is None:
+        raise HTTPException(400, "没有可用模型服务商")
+    model = body.model or next(iter((prov.models or {}).keys()), "")
+    if not model:
+        raise HTTPException(400, "该服务商没有配置任何模型")
+    _assert_priced(prov, model)
+
+    spec = {"role_key": key, "label": body.label.strip()[:80] or key,
+            "capabilities": caps, "tools": body.tools or ["files"],
+            "charter": body.charter.strip(),
+            "io_contract": body.io_contract or "按任务要求输入输出",
+            "acceptance": body.acceptance or "产出必须能被独立审查方回查到证据"}
+    tpl = team.to_template(spec)
+    a = Agent(project_id=p.id, key=key, name=key, role=tpl["role"],
+              system_prompt=tpl["prompt"], provider_id=prov.id, model=model,
+              tools=tpl["tools"], capabilities=caps, charter=spec["charter"],
+              file_scope=["."], max_calls=200)
+    db.add(a)
+    db.commit()
+    add_audit(db, p.id, "user", "agent.added", f"{spec['label']}（{key}）能力 {caps}")
+    db.commit()
+    return {"id": a.id, "key": key, "capabilities": caps}
+
+
+@router.delete("/projects/{project_id}/agents/{agent_id}")
+def remove_agent(project_id: str, agent_id: str, db: Session = Depends(get_db)):
+    """移除智能体。主持与最后一名独立审查方不可删——删了就退化成单模型自评。"""
+    p = _pid(project_id, db)
+    if p.status == "running":
+        raise HTTPException(400, "项目正在运行，先暂停再改团队")
+    a = db.get(Agent, agent_id)
+    if not a or a.project_id != p.id:
+        raise HTTPException(404, "成员不存在")
+    others = [x for x in db.scalars(select(Agent).where(Agent.project_id == p.id)).all()
+              if x.id != a.id]
+    if registry.has(a, registry.CAP_CHAIR):
+        raise HTTPException(400, "不能移除唯一主持成员")
+    if registry.has(a, registry.CAP_REVIEW) and not any(
+            registry.has(x, registry.CAP_REVIEW) for x in others):
+        raise HTTPException(400, "不能移除最后一名独立审查成员，否则退化为单模型自评")
+    busy = db.scalars(select(Task).where(Task.project_id == p.id,
+                                         Task.assignee_id == a.id,
+                                         Task.status.in_(["READY", "RUNNING", "REWORK"]))).first()
+    if busy:
+        raise HTTPException(400, f"该成员还有未完成任务「{busy.title}」，先改派或取消")
+    label = a.role
+    db.delete(a)
+    db.commit()
+    add_audit(db, p.id, "user", "agent.removed", f"{label}（{a.key}）")
+    db.commit()
+    return {"ok": True}
 
 
 class RetryIn(BaseModel):
@@ -379,6 +516,7 @@ def project_detail(project_id: str, db: Session = Depends(get_db)):
                     "reserved_usd": p.reserved_usd, "auto_mode": p.auto_mode, "emergency_stop": p.emergency_stop},
         "agents": [{"id": a.id, "key": a.key, "name": a.name, "role": a.role, "model": a.model,
                     "tools": a.tools, "enabled": a.enabled, "calls_used": a.calls_used, "max_calls": a.max_calls,
+                    "capabilities": sorted(registry.caps_of(a)), "charter": a.charter or "",
                     "provider_id": a.provider_id, "vendor": vendor_of(db, a)} for a in agents],
         "tasks": [{"id": t.id, "title": t.title, "goal": t.goal, "status": t.status, "priority": t.priority,
                    "assignee_id": t.assignee_id, "reviewer_id": t.reviewer_id, "deps": t.deps,
@@ -763,6 +901,9 @@ def health():
 
 @router.get("/meta")
 def meta():
+    # 软件模板只作为兼容默认值列出；真实候选角色库见 /registry/roles
     return {"team": [{"key": s["key"], "name": s["name"], "role": s["role"], "tools": s["tools"]} for s in TEAM_TEMPLATE],
+            "role_kinds": list(registry.ROLE_LIBRARY.keys()),
+            "capabilities": sorted(registry.CAPABILITIES),
             "task_statuses": ["PENDING", "READY", "RUNNING", "BLOCKED", "WAITING_APPROVAL",
                               "IN_REVIEW", "REWORK", "COMPLETED", "FAILED", "CANCELLED"]}

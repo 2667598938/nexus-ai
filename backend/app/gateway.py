@@ -295,13 +295,72 @@ class Mock(BaseProvider):
                           {"is_mock": True})
 
 
+def _mock_document_reply(cap: str, user: str) -> str:
+    """研究/分析型成员的确定性产出：文档而非代码。
+
+    只用于离线验证「非软件团队能否走通全链路」，内容明确标记为模拟，
+    不冒充真实研究结论。真实研究必须接真实模型。
+    """
+    if "文件清单" in user or "只输出文件清单" in user:
+        # 按任务意图决定产出路径，避免两个任务都写同一个文件
+        doc = ("report.md" if ("撰写" in user or "成果文档" in user)
+               else ("analysis.md" if cap == "analyze" else "evidence.md"))
+        return json.dumps({"summary": "模拟：给出一份文档产出",
+                           "files": [{"path": doc, "purpose": "成果文档",
+                                      "estimated_lines": 24}]}, ensure_ascii=False)
+    if "继续写文件" in user:
+        return json.dumps({"path": "report.md", "content": "\n## 补充说明\n\n（模拟内容）\n", "done": True},
+                          ensure_ascii=False)
+    label = "文献证据清单" if cap == "research" else "数据分析结论"
+    path = ("report.md" if ("report.md" in user or "撰写" in user)
+            else ("evidence.md" if cap == "research" else "analysis.md"))
+    body = (f"# {label}（确定性模拟内容，非真实研究结论）\n\n"
+            "## 范围\n\n本文件由本地模拟器生成，仅用于验证非软件团队的编排链路。\n\n"
+            "## 条目\n\n"
+            "1. 结论 A：来源占位 SRC-001，需真实模型替换为可溯源出处。\n"
+            "2. 结论 B：来源占位 SRC-002，同上。\n\n"
+            "## 限制\n\n模拟器不检索外部资料，因此本文件不构成任何真实证据。\n")
+    return json.dumps({"path": path, "content": body, "done": True}, ensure_ascii=False)
+
+
 def mock_reply(model: str, system: str, user: str) -> str:
     m = model.replace("mock-", "").lower()
+    # v0.6：模型槽位改成按能力命名（mock-chair / mock-research ...），
+    # 这里必须同时认能力名，否则全部落到兜底散文，非软件项目一律跑不起来。
+    _cap_alias = {
+        "chair": "lead", "plan": "pm", "write_files": "dev",
+        "run_tests": "test", "review": "reviewer",
+        "research": "research", "analyze": "analyze",
+    }
+    m = _cap_alias.get(m, m)
+    # 非软件项目：研究与分析型产出走文档路径，不产代码、不跑测试脚本
+    if m in ("research", "analyze"):
+        return _mock_document_reply(m, user)
     attempt = 1
     for token in ("第2次", "第 2 次", "attempt=2", "尝试 2"):
         if token in user:
             attempt = 2
     if "lead" in m or "planner" in m:
+        # 主持必须按**当前真实团队名单**分派，不能写死 dev/reviewer，
+        # 否则学术/数据/商业团队的任务会分给不存在的成员。
+        roster = re.findall(r"([a-z0-9_]+)=([^（\n]+)（能力：([^）]*)）", user)
+        if roster:
+            def _find(cap: str) -> str:
+                return next((k for k, _lbl, cs in roster if cap in cs), "")
+            producer = _find("write_files") or _find("research") or _find("analyze")
+            reviewer = _find("review")
+            if producer and "write_files" not in dict((k, cs) for k, _l, cs in roster).get(producer, ""):
+                return json.dumps({"tasks": [
+                    {"title": "检索并整理证据材料", "goal": "产出带出处的材料清单",
+                     "acceptance": ["每条结论有出处", "产出文件存在"],
+                     "assignee": producer, "deps": [], "outputs": ["evidence.md"]},
+                    {"title": "撰写核心成果文档", "goal": "基于证据产出可核验的成果文档",
+                     "acceptance": ["结论挂到具体证据", "文档结构完整"],
+                     "assignee": producer, "deps": ["1"], "outputs": ["report.md"]},
+                    {"title": "独立审查", "goal": "逐条回查证据并给出结论",
+                     "acceptance": ["给出 PASS/FAIL 与证据"],
+                     "assignee": reviewer, "deps": ["1", "2"], "review_of": True},
+                ]}, ensure_ascii=False)
         return json.dumps({
             "tasks": [
                 {"title": "搭建项目骨架与入口页面", "goal": "生成可运行的入口页面",

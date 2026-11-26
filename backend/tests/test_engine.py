@@ -498,3 +498,77 @@ def test_role_library_covers_five_domains():
         lib = registry.library_for(kind)
         assert lib, kind
         assert all(m["charter"] and m["acceptance"] for m in lib), kind
+
+
+# ---------- v0.6 动态团队组建 ----------
+
+from app import team as team_mod  # noqa: E402
+
+
+def test_infer_kind_across_domains():
+    cases = {
+        "做一个待办清单网页应用，前端 vue 后端 python": "software",
+        "设计一款 roguelike 游戏的核心玩法与关卡数值策划案": "game",
+        "写一篇时间序列异常检测的文献综述，要求可复现与审稿": "research",
+        "对订单数据集做清洗与统计显著性回归分析，输出指标口径报表": "data",
+        "做一份商业计划书，包含赛道竞品分析与财务测算营收定价": "business",
+    }
+    for brief, want in cases.items():
+        got, _ = team_mod.infer_kind(brief)
+        assert got == want, (brief, got, want)
+
+
+def test_infer_kind_falls_back_to_software():
+    got, scores = team_mod.infer_kind("完全无法判断的目标")
+    assert got == "software"
+    assert all(v == 0 for v in scores.values())
+
+
+def test_compose_research_team_has_no_dev_test():
+    """方向纠偏核心：学术项目不该被塞进开发和测试。"""
+    members, dropped = team_mod.compose("research")
+    keys = {m["role_key"] for m in members}
+    assert "dev" not in keys and "test" not in keys
+    assert "lit_reviewer" in keys and "referee" in keys
+    assert dropped, "应说明哪些角色未组建及原因"
+
+
+def test_compose_covers_required_caps_every_domain():
+    for kind in ("software", "game", "research", "data", "business"):
+        members, _ = team_mod.compose(kind)
+        covered = set()
+        for m in members:
+            covered |= set(m["capabilities"])
+        assert registry.required_caps(kind) <= covered, kind
+
+
+def test_plan_team_is_valid_for_every_domain():
+    for kind in ("software", "game", "research", "data", "business"):
+        plan = team_mod.plan_team("任意目标", kind)
+        assert plan["valid"], (kind, plan["errors"])
+        assert plan["templates"], kind
+        assert all(t["prompt"] and t["capabilities"] for t in plan["templates"])
+
+
+def test_plan_team_minimizes_members():
+    """不堆砌：组建人数必须少于角色库总数。"""
+    for kind in ("software", "game", "research", "data", "business"):
+        plan = team_mod.plan_team("任意目标", kind)
+        assert len(plan["members"]) < len(registry.library_for(kind)), kind
+
+
+def test_to_template_prompt_carries_charter_and_acceptance():
+    spec = registry.library_for("research")[1]
+    tpl = team_mod.to_template(spec)
+    assert spec["charter"] in tpl["prompt"]
+    assert spec["acceptance"] in tpl["prompt"]
+    assert tpl["role"] == spec["label"]
+
+
+def test_composed_reviewer_does_not_produce():
+    """审查方不能同时是产出方，否则等于自己审自己。"""
+    for kind in ("software", "game", "research", "data", "business"):
+        members, _ = team_mod.compose(kind)
+        revs = [m for m in members if registry.CAP_REVIEW in m["capabilities"]]
+        assert revs, kind
+        assert not (set(revs[0]["capabilities"]) & registry.PRODUCING), (kind, revs[0])

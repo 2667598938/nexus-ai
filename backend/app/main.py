@@ -31,10 +31,32 @@ def bootstrap_mock_provider() -> None:
         db.commit()
 
 
+def ensure_mock_slots() -> None:
+    """给存量 mock 服务商补齐按能力命名的槽位（幂等、只增不改）。
+
+    bootstrap 只在首次建库时跑，老库里的 mock 只有 mock-lead/pm/arch/dev/test/reviewer。
+    动态团队里的 research / analyze 成员匹配不到槽位，会按序号乱分到 mock-arch，
+    导致非软件项目一律跑不起来。这里补齐，单价 0 保证零成本。
+    """
+    with SessionLocal() as db:
+        for prov in db.scalars(select(Provider).where(Provider.kind == "mock")).all():
+            models = dict(prov.models or {})
+            added = False
+            for c in sorted(registry.CAPABILITIES) + ["generic"]:
+                name = f"mock-{c}"
+                if name not in models:
+                    models[name] = {"in": 0.0, "out": 0.0}
+                    added = True
+            if added:
+                prov.models = models
+        db.commit()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     bootstrap_mock_provider()
+    ensure_mock_slots()
     recover_on_boot()
     yield
 

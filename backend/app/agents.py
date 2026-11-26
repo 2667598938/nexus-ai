@@ -118,17 +118,24 @@ TEAM_TEMPLATE: list[dict[str, Any]] = [
 ]
 
 
-def ensure_team(db: Session, project: Project, provider_ids: list[str]) -> list[Agent]:
+def ensure_team(db: Session, project: Project, provider_ids: list[str],
+                specs: list[dict[str, Any]] | None = None) -> list[Agent]:
+    """建团队。specs 为空时沿用软件模板，保证既有项目行为不变。
+
+    v0.6：specs 可以来自 registry 角色库或用户自定义，角色名不再限定六种。
+    """
     existing = db.scalars(select(Agent).where(Agent.project_id == project.id)).all()
     if existing:
         return list(existing)
     agents: list[Agent] = []
-    for i, spec in enumerate(TEAM_TEMPLATE):
+    for i, spec in enumerate(specs if specs else TEAM_TEMPLATE):
         pid = provider_ids[i % len(provider_ids)] if provider_ids else ""
         a = Agent(
-            project_id=project.id, key=spec["key"], name=spec["name"], role=spec["role"],
-            system_prompt=spec["prompt"], provider_id=pid, model="",
+            project_id=project.id, key=spec["key"], name=spec.get("name") or spec["key"],
+            role=spec["role"], system_prompt=spec["prompt"], provider_id=pid, model="",
             tools=spec["tools"], file_scope=["."], max_calls=200,
+            capabilities=list(spec.get("capabilities") or []),
+            charter=str(spec.get("charter") or ""),
         )
         db.add(a)
         agents.append(a)
