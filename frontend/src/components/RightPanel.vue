@@ -62,7 +62,7 @@ const runningAgents = computed(() => props.agents.filter((a) => a.key !== "lead"
       <div class="sh"><span>模型调用预算</span><span class="x">USD</span></div>
       <div class="budget-num">
         ${{ (project.spent_usd || 0).toFixed(4) }}
-        <small>/ ${{ (project.budget_usd || 0).toFixed(2) }}</small>
+        <small>/ ${{ (project.budget_usd || 0) > 0 && (project.budget_usd || 0) < 0.01 ? (project.budget_usd || 0).toFixed(4) : (project.budget_usd || 0).toFixed(2) }}</small>
       </div>
       <div class="bar" :class="budgetClass"><i :style="{ width: budgetPct + '%' }"></i></div>
       <div class="kv">

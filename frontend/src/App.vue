@@ -6,9 +6,12 @@ import Meeting from "./components/Meeting.vue";
 import Board from "./components/Board.vue";
 import Evidence from "./components/Evidence.vue";
 import RightPanel from "./components/RightPanel.vue";
+import Providers from "./components/Providers.vue";
+import Team from "./components/Team.vue";
 import { PROJECT_STATUS } from "./theme";
 
 const projects = ref([]);
+const providers = ref([]);
 const pid = ref("");
 const detail = ref(null);
 const messages = ref([]);
@@ -29,11 +32,22 @@ const spentPct = computed(() => {
   return Math.min(100, Math.round(((p.spent_usd || 0) / p.budget_usd) * 100));
 });
 
+function usd(v) {
+  const n = Number(v || 0);
+  return n > 0 && n < 0.01 ? n.toFixed(4) : n.toFixed(2);
+}
+
 function byPriority(a, b) {
   return (a.priority ?? 2) - (b.priority ?? 2);
 }
 
+async function loadProviders() {
+  try { providers.value = await api.providers(); }
+  catch (e) { error.value = String(e.message || e); }
+}
+
 async function refreshAll() {
+  await loadProviders();
   projects.value = await api.projects();
   if (!pid.value && projects.value.length) await select(projects.value[0].id);
 }
@@ -149,6 +163,22 @@ async function decide(id, approved) {
   }
 }
 
+async function saveTeam(assignments) {
+  if (!pid.value) return;
+  busy.value = true;
+  error.value = "";
+  try {
+    const r = await api.saveTeam(pid.value, assignments);
+    const d = await api.detail(pid.value);
+    detail.value = d;
+    if (r.changed?.length) error.value = "已改绑：" + r.changed.join("；");
+  } catch (e) {
+    error.value = String(e.message || e);
+  } finally {
+    busy.value = false;
+  }
+}
+
 const form = ref({ name: "", brief: "", constraints: "", budget_usd: 1.0 });
 
 async function createProject() {
@@ -184,7 +214,7 @@ onUnmounted(() => { if (es.value) es.value.close(); });
     <div class="spacer"></div>
 
     <div v-if="project" class="budget-chip">
-      预算 <b>${{ (project.spent_usd || 0).toFixed(4) }}</b> / ${{ (project.budget_usd || 0).toFixed(2) }}
+      预算 <b>${{ (project.spent_usd || 0).toFixed(4) }}</b> / ${{ usd(project.budget_usd) }}
       <span style="color:var(--faint)">{{ spentPct }}%</span>
     </div>
     <span v-if="project" class="status-pill" :class="project.status">
@@ -221,6 +251,9 @@ onUnmounted(() => { if (es.value) es.value.close(); });
                :status="project.status" :running="running" @say="say" />
       <Board v-if="view === 'board'" :tasks="tasks" :agents="agents" />
       <Evidence v-if="view === 'evidence'" :pid="pid" />
+      <Providers v-if="view === 'providers'" :providers="providers" @refresh="loadProviders" />
+      <Team v-if="view === 'team'" :project="project" :agents="agents" :providers="providers"
+            :busy="busy" @save="saveTeam" />
     </div>
 
     <RightPanel :project="project" :tasks="tasks" :approvals="approvals" :agents="agents" :busy="busy"

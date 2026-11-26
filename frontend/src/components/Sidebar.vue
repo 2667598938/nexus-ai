@@ -24,6 +24,10 @@ const NAV = [
   { key: "board", label: "任务看板", ico: "▤" },
   { key: "evidence", label: "文件与证据", ico: "▧" },
 ];
+const PLATFORM = [
+  { key: "providers", label: "模型接入", ico: "⊕" },
+  { key: "team", label: "团队配置", ico: "⇄" },
+];
 </script>
 
 <template>
@@ -47,6 +51,13 @@ const NAV = [
       <span class="ico">{{ n.ico }}</span>
       <span>{{ n.label }}</span>
       <span v-if="n.key === 'board' && current" class="count">{{ current.tasks_total }}</span>
+    </div>
+
+    <div class="side-label"><span>平台</span></div>
+    <div v-for="n in PLATFORM" :key="n.key" class="nav-item" :class="{ active: view === n.key }"
+         @click="$emit('view', n.key)">
+      <span class="ico">{{ n.ico }}</span>
+      <span>{{ n.label }}</span>
     </div>
 
     <div class="side-label"><span>AI 研发团队</span><span>{{ agents.length }}</span></div>

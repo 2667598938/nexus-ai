@@ -32,12 +32,35 @@ class ProviderIn(BaseModel):
     enabled: bool = True
 
 
+class ProviderPatch(BaseModel):
+    name: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    models: dict[str, dict[str, float]] | None = None
+    enabled: bool | None = None
+
+
+class TestIn(BaseModel):
+    model: str = ""
+
+
+class TeamAssignment(BaseModel):
+    key: str
+    provider_id: str
+    model: str
+
+
+class TeamIn(BaseModel):
+    assignments: list[TeamAssignment] = Field(default_factory=list)
+
+
 class ProjectIn(BaseModel):
     name: str
     brief: str
     constraints: str = ""
     budget_usd: float = 5.0
     provider_ids: list[str] = Field(default_factory=list)
+    team: list[TeamAssignment] = Field(default_factory=list)
     auto_mode: bool = True
 
 
@@ -87,15 +110,19 @@ def create_provider(body: ProviderIn, db: Session = Depends(get_db)):
                                "long_context": body.kind in ("openai", "anthropic", "gemini")})
     db.add(p)
     db.commit()
-    return {"id": p.id, "created": True}
+    add_audit(db, "", "user", "provider.create", f"{p.name}｜{p.kind}｜{p.base_url}")
+    db.commit()
+    return {"id": p.id, "created": True, "name": p.name, "kind": p.kind, "base_url": p.base_url,
+            "api_key_masked": mask_secret(decrypt_secret(p.api_key_enc)), "enabled": p.enabled,
+            "models": p.models}
 
 
 @router.post("/providers/{provider_id}/test")
-async def test_provider(provider_id: str, db: Session = Depends(get_db)):
+async def test_provider(provider_id: str, body: TestIn | None = None, db: Session = Depends(get_db)):
     p = db.get(Provider, provider_id)
     if not p:
         raise HTTPException(404, "服务商不存在")
-    model = next(iter((p.models or {}).keys()), "")
+    model = (body.model if body and body.model else "") or next(iter((p.models or {}).keys()), "")
     if not model:
         raise HTTPException(400, "未配置模型与价格")
     cfg = {"name": p.name, "kind": p.kind, "base_url": p.base_url,
@@ -107,6 +134,46 @@ async def test_provider(provider_id: str, db: Session = Depends(get_db)):
         return {"ok": True, "reply": res.text[:60], "latency_ms": res.latency_ms, "model": model}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": str(e)[:300], "model": model}
+
+
+@router.patch("/providers/{provider_id}")
+def update_provider(provider_id: str, body: ProviderPatch, db: Session = Depends(get_db)):
+    p = db.get(Provider, provider_id)
+    if not p:
+        raise HTTPException(404, "服务商不存在")
+    if body.name:
+        p.name = body.name.strip()[:80]
+    if body.base_url:
+        p.base_url = body.base_url.strip().rstrip("/")
+    if body.api_key:
+        p.api_key_enc = encrypt_secret(body.api_key.strip())
+    if body.models is not None:
+        p.models = body.models
+    if body.enabled is not None:
+        p.enabled = body.enabled
+    db.commit()
+    add_audit(db, "", "user", "provider.update",
+              f"{p.name}｜模型={list((p.models or {}).keys())}｜enabled={p.enabled}"
+              f"｜key={'已更新' if body.api_key else '未改'}")
+    db.commit()
+    return {"ok": True, "id": p.id}
+
+
+@router.delete("/providers/{provider_id}")
+def delete_provider(provider_id: str, db: Session = Depends(get_db)):
+    p = db.get(Provider, provider_id)
+    if not p:
+        raise HTTPException(404, "服务商不存在")
+    refs = db.scalars(select(Agent).where(Agent.provider_id == provider_id)).all()
+    if refs:
+        names = "、".join(sorted({a.name for a in refs}))[:80]
+        raise HTTPException(409, f"还有 {len(refs)} 个智能体绑在它上面（{names}），先在团队配置里改绑")
+    name = p.name
+    db.delete(p)
+    db.commit()
+    add_audit(db, "", "user", "provider.delete", name)
+    db.commit()
+    return {"ok": True}
 
 
 # ---------- 项目 ----------
@@ -130,10 +197,46 @@ def create_project(body: ProjectIn, db: Session = Depends(get_db)):
             continue
         exact = [m for m in models if m.lower().endswith(a.key) or m.lower() == a.key]
         a.model = exact[0] if exact else models[TEAM_TEMPLATE.index(next(s for s in TEAM_TEMPLATE if s["key"] == a.key)) % len(models)]
+    # 用户在创建时显式指定的「角色 → 服务商/模型」覆盖自动分配
+    for asg in body.team:
+        a = next((x for x in agents if x.key == asg.key), None)
+        prov = db.get(Provider, asg.provider_id)
+        if not a or not prov:
+            continue
+        if asg.model not in (prov.models or {}):
+            raise HTTPException(400, f"{prov.name} 未配置模型 {asg.model} 的价格")
+        a.provider_id = prov.id
+        a.model = asg.model
     db.commit()
     add_audit(db, p.id, "user", "project.created", f"{p.name}｜预算 ${p.budget_usd}")
     db.commit()
     return {"id": p.id, "agents": len(agents)}
+
+
+@router.put("/projects/{project_id}/team")
+def set_team(project_id: str, body: TeamIn, db: Session = Depends(get_db)):
+    """把某个角色改绑到另一个服务商/模型。改完下一次模型调用即生效，不需要重启。"""
+    p = _pid(project_id, db)
+    changed: list[str] = []
+    for asg in body.assignments:
+        a = db.scalars(select(Agent).where(Agent.project_id == p.id, Agent.key == asg.key)).first()
+        if not a:
+            raise HTTPException(400, f"项目里没有角色 {asg.key}")
+        prov = db.get(Provider, asg.provider_id)
+        if not prov:
+            raise HTTPException(400, f"服务商不存在：{asg.provider_id}")
+        if asg.model not in (prov.models or {}):
+            raise HTTPException(400, f"{prov.name} 没有配置模型 {asg.model} 的价格，"
+                                     f"先在「模型接入」里补上再绑定")
+        if a.provider_id != prov.id or a.model != asg.model:
+            changed.append(f"{a.name}（{a.role}）→ {prov.name}/{asg.model}")
+            a.provider_id = prov.id
+            a.model = asg.model
+    db.commit()
+    if changed:
+        add_audit(db, p.id, "user", "team.rebind", "；".join(changed)[:1000])
+        db.commit()
+    return {"ok": True, "changed": changed, "running": p.status == "running"}
 
 
 @router.get("/projects")

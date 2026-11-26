@@ -91,5 +91,5 @@ Invoke-RestMethod http://127.0.0.1:8899/api/providers -Method Post -Headers $h -
 ## 5. 明确未做的事
 
 - 没有做过任何一次真实模型的项目级运行（缺 key）。
-- 没有 provider 管理页面，只能走 API。
-- 已知缺陷：`POST /api/providers` 的响应体字段不全（`GET /api/providers` 正常），前端若据此刷新会显示空名。列为 P1。
+- 模型接入页面与团队绑定页面已在 0.3.0 补上（侧栏「平台」分组），不需要再用 API 手工加。
+- 已知边界：模型名与价格必须手工填，系统不内置一份可能过期的厂商价目表；价格填错会让预算闸门算错。

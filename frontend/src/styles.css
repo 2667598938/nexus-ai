@@ -367,6 +367,77 @@ pre.code {
   background: #171c27; border: 1px solid var(--border-soft); border-radius: 3px; padding: 0 3px;
 }
 
+/* ---------------- 模型接入 / 团队配置 ---------------- */
+.settings { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 26px; }
+.settings-inner { max-width: 1040px; }
+.settings-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
+.settings-head h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; letter-spacing: .2px; }
+.settings-head p { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.65; max-width: 720px; }
+.settings-head > button { margin-left: auto; flex: none; }
+.settings-msg {
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
+  border-radius: 6px; padding: 6px 10px; font-size: 11.5px; margin-bottom: 10px; line-height: 1.55;
+}
+
+.prov-card {
+  border: 1px solid var(--border); background: var(--card); border-radius: var(--r-lg);
+  padding: 9px 11px; margin-bottom: 8px;
+}
+.prov-row1 { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.prov-name { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.prov-url { font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
+.prov-row2 { display: flex; align-items: center; gap: 10px; margin-top: 6px; flex-wrap: wrap; }
+.prov-key { font-family: var(--mono); font-size: 10.5px; color: #6f7a90; }
+.model-chip {
+  display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); font-size: 10.5px;
+  border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; margin: 0 5px 4px 0; color: #a8b2c6;
+}
+.model-chip i { color: var(--faint); font-style: normal; font-size: 9.5px; }
+.prov-test { margin-top: 7px; border-radius: 5px; padding: 5px 8px; font-size: 11px; line-height: 1.55; font-family: var(--mono); }
+.prov-test.ok { background: #10201a; border: 1px solid #1e4d3c; color: #9ef0ce; }
+.prov-test.bad { background: #1e1216; border: 1px solid #4a2530; color: #f6b4b4; word-break: break-all; }
+
+.add-card {
+  border: 1px solid var(--border); background: var(--surface); border-radius: var(--r-lg);
+  padding: 12px; margin-top: 14px;
+}
+.add-title { font-size: 12.5px; font-weight: 600; margin-bottom: 9px; }
+.preset-row { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 12px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.lbl { display: block; font-size: 10.5px; color: var(--faint); margin: 9px 0 4px; letter-spacing: .04em; }
+.input {
+  width: 100%; background: var(--card); border: 1px solid var(--border); color: var(--text);
+  border-radius: 6px; padding: 6px 8px; outline: none; font-size: 12px; font-family: inherit;
+}
+.input:focus { border-color: #3f4a66; }
+.input.num { max-width: 108px; font-family: var(--mono); }
+.model-row { display: flex; gap: 6px; margin-bottom: 5px; }
+.add-foot { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+.faint { color: var(--faint); font-size: 10.5px; }
+
+.cross-note {
+  display: flex; align-items: center; gap: 6px; font-size: 11.5px;
+  border-radius: 6px; padding: 6px 10px; margin-bottom: 10px; line-height: 1.5;
+}
+.cross-note.ok { background: #10201a; border: 1px solid #1e4d3c; color: #9ef0ce; }
+.cross-note.warn { background: #1d1810; border: 1px solid #4a3a1e; color: #f9d89a; }
+
+.team-table { border: 1px solid var(--border); border-radius: var(--r-lg); overflow: hidden; }
+.team-head {
+  display: grid; grid-template-columns: 148px 1fr 1fr 118px; gap: 10px;
+  padding: 7px 11px; background: var(--surface-2); font-size: 10.5px; color: var(--faint);
+  letter-spacing: .05em; text-transform: uppercase;
+}
+.team-row {
+  display: grid; grid-template-columns: 148px 1fr 1fr 118px; gap: 10px; align-items: center;
+  padding: 8px 11px; border-top: 1px solid var(--border-soft); background: var(--card);
+}
+.team-role { display: flex; flex-direction: column; }
+.team-role b { font-size: 12px; font-weight: 600; }
+.team-role span { font-size: 10.5px; color: var(--faint); }
+.team-tools { font-family: var(--mono); font-size: 10px; color: var(--faint); }
+.team-foot { font-size: 10.5px; color: var(--faint); margin-top: 9px; line-height: 1.6; }
+
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-thumb { background: #2a3242; border-radius: 3px; }
 ::-webkit-scrollbar-thumb:hover { background: #35405a; }

@@ -32,5 +32,12 @@ export const api = {
   decide: (id, approved, note = "") =>
     req(`/approvals/${id}/decide`, { method: "POST", body: JSON.stringify({ approved, note }) }),
   providers: () => req("/providers"),
+  createProvider: (b) => req("/providers", { method: "POST", body: JSON.stringify(b) }),
+  patchProvider: (id, b) => req(`/providers/${id}`, { method: "PATCH", body: JSON.stringify(b) }),
+  deleteProvider: (id) => req(`/providers/${id}`, { method: "DELETE" }),
+  testProvider: (id, model = "") =>
+    req(`/providers/${id}/test`, { method: "POST", body: JSON.stringify({ model }) }),
+  saveTeam: (id, assignments) =>
+    req(`/projects/${id}/team`, { method: "PUT", body: JSON.stringify({ assignments }) }),
   meta: () => req("/meta"),
 };
