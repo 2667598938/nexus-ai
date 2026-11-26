@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import traceback
 import time
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -392,11 +393,38 @@ async def execute_task(project_id: str, task_id: str) -> None:
             db.commit()
             bus.publish(project_id, {"type": "blocked", "reason": str(e)})
         except Exception as e:  # noqa: BLE001
-            _set_task(db, task, "FAILED", str(e)[:1000])
+            # 有些异常（如 TimeoutError）的 str() 是空字符串。之前这里直接写 str(e)，
+            # 结果库里只留一条空记录，用户完全不知道为什么停。必须带上类型名与堆栈。
+            reason = str(e).strip() or f"{type(e).__name__}（该异常没有附带错误信息）"
+            _set_task(db, task, "FAILED", reason[:1000])
             db.add(TaskAttempt(task_id=task.id, attempt_no=attempt_no, agent_id=task.assignee_id,
-                               status="error", error=str(e)[:2000], started_at=started, ended_at=now()))
+                               status="error", error=(reason + "\n" + traceback.format_exc())[:2000],
+                               started_at=started, ended_at=now()))
+            add_audit(db, project_id, "engine", "task.error", f"{task.title}｜{reason[:300]}")
             db.commit()
-            bus.publish(project_id, {"type": "task:error", "id": task.id, "error": str(e)[:400]})
+            bus.publish(project_id, {"type": "task:error", "id": task.id, "error": reason[:400]})
+
+
+def file_evidence(root: Path, files: list[dict], per_file: int = 6000, total: int = 14000) -> str:
+    """审查证据必须来自磁盘上的真实文件。
+
+    之前这里每个文件只喂 900 字符，真实模型看到 app.js 被切断，于是判
+    「文件内容不完整」——这是喂给它的证据不全，不是它误判。截断时必须写明。
+    """
+    out, used = "", 0
+    for f in files[:6]:
+        if used >= total:
+            break
+        try:
+            text = tools.read_file(root, f["path"])
+        except Exception:
+            continue
+        chunk = text[:per_file]
+        out += f"\n【{f['path']}】（全文件 {len(text)} 字符）\n{chunk}\n"
+        used += len(chunk)
+        if len(text) > per_file:
+            out += f"（此处只截取前 {per_file} 字符，完整文件在项目目录里）\n"
+    return out
 
 
 async def _dev_cycle(db: Session, project: Project, task: Task, agents: dict[str, Agent],
@@ -406,41 +434,87 @@ async def _dev_cycle(db: Session, project: Project, task: Task, agents: dict[str
         raise RuntimeError("缺少开发工程师智能体")
     cost = 0.0
 
-    # 1) 开发：产出真实文件
+    # 1a) 先要文件清单，不要内容。
+    # 真实模型的输出上限通常 4k–8k token，一个任务塞 6 个文件必然被截断，
+    # 截断后既写不进文件、也解析不成 JSON。所以拆成两步：先定清单，再逐文件写。
     extra = ""
     if task.review_note:
         extra = f"【上一轮审查未通过，必须修复】\n{task.review_note[:1500]}"
-    msgs = build_messages(db, project, dev, task=task, purpose="execute", session_id=sid,
-                          extra=extra, instruction=f"执行任务并输出文件。这是第 {task.attempts + 1} 次尝试。")
-    res = await speak(db, project, dev, msgs, session_id=sid, msg_type="task_result",
-                      task_id=task.id, json_mode=True, max_tokens=2200)
-    cost += res.cost_usd
-    payload = parse_json_loose(res.text) or {}
-    files = payload.get("files") or []
-    if not files:
-        return "FAIL", "开发智能体没有产出任何文件", cost
+    plan_msgs = build_messages(db, project, dev, task=task, purpose="execute", session_id=sid,
+                               extra=extra,
+                               instruction=("先只输出文件清单，不要写任何文件内容。JSON 格式："
+                                            '{"summary":"一句话交付说明",'
+                                            '"files":[{"path":"index.html","purpose":"这个文件干什么"}]}。'
+                                            "最多 6 个文件，只写相对路径。"))
+    pres = await speak(db, project, dev, plan_msgs, session_id=sid, msg_type="task_result",
+                       task_id=task.id, json_mode=True, max_tokens=700)
+    cost += pres.cost_usd
+    plan = parse_json_loose(pres.text) or {}
+    plan_items: list[dict[str, str]] = []
+    for it in (plan.get("files") or []):
+        rel = str(it.get("path") or "").strip()
+        if rel and rel not in [x["path"] for x in plan_items]:
+            plan_items.append({"path": rel, "content": str(it.get("content") or "")})
+    plan_items = plan_items[:6]
+    if not plan_items:
+        return "FAIL", (f"开发智能体没有给出文件清单（返回 {pres.completion_tokens} token，"
+                        f"前 120 字：{(pres.text or '')[:120]}）"), cost
 
-    for f in files[:8]:
-        rel = str(f.get("path") or "").strip()
-        content = str(f.get("content") or "")
-        if not rel:
-            continue
+    def write_one(path: str, content: str) -> str:
         try:
-            info = tools.write_file(root, rel, content)
+            info = tools.write_file(root, path, content)
         except tools.ToolError as e:
-            _audit_tool(db, project, task, dev, "write_file", {"path": rel}, {"ok": False, "stderr": str(e)})
-            add_audit(db, project.id, dev.name, "tool.denied", f"write_file {rel}｜{e}")
+            _audit_tool(db, project, task, dev, "write_file", {"path": path}, {"ok": False, "stderr": str(e)})
+            add_audit(db, project.id, dev.name, "tool.denied", f"write_file {path}｜{e}")
             db.commit()
-            bus.publish(project.id, {"type": "audit:denied", "tool": "write_file", "path": rel, "reason": str(e)})
-            return "FAIL", f"文件写入被拒绝：{e}", cost
-        _audit_tool(db, project, task, dev, "write_file", {"path": rel},
+            bus.publish(project.id, {"type": "audit:denied", "tool": "write_file", "path": path, "reason": str(e)})
+            return f"文件写入被拒绝：{e}"
+        _audit_tool(db, project, task, dev, "write_file", {"path": path},
                     {"ok": True, "stdout": f"{info['bytes']} bytes", "duration_ms": 0})
-        prev = db.scalars(select(Artifact).where(Artifact.project_id == project.id, Artifact.path == rel)
+        prev = db.scalars(select(Artifact).where(Artifact.project_id == project.id, Artifact.path == path)
                           .order_by(Artifact.version.desc())).first()
-        db.add(Artifact(project_id=project.id, task_id=task.id, path=rel,
+        db.add(Artifact(project_id=project.id, task_id=task.id, path=path,
                         version=(prev.version + 1 if prev else 1), sha256=info["sha256"],
                         size=info["bytes"], content=content[:200000]))
         db.commit()
+        return ""
+
+    written: list[str] = []
+    # 有的实现方（本地模拟器、部分模型的 JSON 模式）一次就把内容给全了。
+    # 这种情况下不必再逐个追问，否则会把已写好的内容再问一遍、还可能问不出来。
+    if all(x["content"].strip() for x in plan_items):
+        for it in plan_items:
+            err = write_one(it["path"], it["content"])
+            if err:
+                return "FAIL", err, cost
+            written.append(it["path"])
+    else:
+        for it in plan_items:
+            rel = it["path"]
+            done_note = ("\n【已写好的文件】\n" + "\n".join(f"- {p}" for p in written)) if written else ""
+            fp = build_messages(db, project, dev, task=task, purpose="execute", session_id=sid,
+                                extra=extra + done_note,
+                                instruction=(f'现在只输出这一个文件的完整内容，JSON：{{"path":"{rel}",'
+                                             '"content":"完整的文件内容"}。不要输出其他文件，不要省略代码，'
+                                             "不要写注释省略号。单个文件控制在 120 行以内，样式表 100 行以内，"
+                                             "超了就删减装饰性内容，不要写注释。"))
+            fres = await speak(db, project, dev, fp, session_id=sid, msg_type="task_result",
+                               task_id=task.id, json_mode=True, max_tokens=8000)
+            cost += fres.cost_usd
+            got = parse_json_loose(fres.text) or {}
+            content = str(got.get("content") or "")
+            path = str(got.get("path") or rel).strip() or rel
+            if not content.strip():
+                ct = fres.completion_tokens or 0
+                why = (f"输出被截断（{ct} token 达到上限）" if ct >= 7900 else "没有可解析的 content 字段")
+                return "FAIL", (f"文件 {rel} 没写出来：{why}。"
+                                f"前 120 字：{(fres.text or '')[:120]}"), cost
+            err = write_one(path, content)
+            if err:
+                return "FAIL", err, cost
+            written.append(path)
+
+    files = [{"path": p} for p in written]
 
     # 2) 测试：真实执行
     tester = agents.get("test")
@@ -448,12 +522,7 @@ async def _dev_cycle(db: Session, project: Project, task: Task, agents: dict[str
     exit_code = None
     if tester:
         listing = "\n".join(f"- {p}" for p in [x["path"] for x in tools.list_files(root, 20)])
-        head = ""
-        for f in files[:3]:
-            try:
-                head += f"\n【{f.get('path')}】\n" + tools.read_file(root, f["path"])[:1200]
-            except Exception:
-                pass
+        head = file_evidence(root, files, per_file=4000, total=8000)
         msgs = build_messages(db, project, tester, task=task, purpose="test",
                               extra=f"【工作区文件】\n{listing}\n{head}",
                               instruction="给出一条可执行的验证命令，只输出 JSON。")
@@ -483,18 +552,13 @@ async def _dev_cycle(db: Session, project: Project, task: Task, agents: dict[str
         return "FAIL", "缺少独立审查智能体，不允许自动通过", cost
     if reviewer.id == dev.id:
         return "FAIL", "审查者与执行者为同一实例，违反独立性要求", cost
-    file_dump = ""
-    for f in files[:4]:
-        try:
-            file_dump += f"\n【{f['path']}】\n" + tools.read_file(root, f["path"])[:900]
-        except Exception:
-            pass
+    file_dump = file_evidence(root, files, per_file=5000, total=12000)
     msgs = build_messages(db, project, reviewer, task=task, purpose="review",
                           extra=f"【执行者产出】{file_dump}\n\n【测试结果】\n{test_out}\n\n【验收标准】\n" +
                                 "\n".join(f"- {a}" for a in (task.acceptance or ["可运行"])),
                           instruction="逐条核对验收标准，只输出 JSON 结论。")
     rres = await speak(db, project, reviewer, msgs, session_id=sid, msg_type="review",
-                       task_id=task.id, json_mode=True, max_tokens=900)
+                       task_id=task.id, json_mode=True, max_tokens=1600)
     cost += rres.cost_usd
     verdict_payload = parse_json_loose(rres.text) or {}
     verdict = str(verdict_payload.get("verdict") or "").upper()
@@ -508,6 +572,10 @@ async def _dev_cycle(db: Session, project: Project, task: Task, agents: dict[str
         "\n".join(f"[{i.get('severity','?')}] {i.get('problem','')}｜证据：{i.get('evidence','')}｜建议：{i.get('fix','')}"
                   for i in issues) + f"\n{verdict_payload.get('note','')}"
     ).strip()
+    # 只写一句"审查结论：FAIL"等于没写：用户和返工的开发都拿不到原因。
+    # 结构化 issues 缺失时，把审查模型的原文附上，保证可追溯。
+    if not issues:
+        note += f"\n（审查模型未返回结构化问题清单，原始输出：{(rres.text or '')[:400]}）"
     if verdict == "PASS":
         db.add(MemoryEntry(project_id=project.id, scope="project",
                            content=f"任务「{task.title}」通过验收，产出：{', '.join(f['path'] for f in files)}",
@@ -524,20 +592,20 @@ async def _review_all(db: Session, project: Project, task: Task, reviewer: Agent
     if not files:
         return "FAIL", "工作区为空，无可审查成果", 0.0
     listing = "\n".join(f"- {f['path']} ({f['size']}B)" for f in files)
-    content = ""
-    for f in files[:6]:
-        try:
-            content += f"\n【{f['path']}】\n" + tools.read_file(root, f["path"])[:900]
-        except Exception:
-            pass
+    content = file_evidence(root, files, per_file=6000, total=14000)
     msgs = build_messages(db, project, reviewer, task=task, purpose="review",
                           extra=f"【交付文件】\n{listing}\n{content}",
                           instruction="对整体交付做终审：核对需求覆盖、可运行性、异常处理，只输出 JSON。")
     res = await speak(db, project, reviewer, msgs, session_id=sid, msg_type="review",
-                      task_id=task.id, json_mode=True, max_tokens=900)
+                      task_id=task.id, json_mode=True, max_tokens=1600)
     payload = parse_json_loose(res.text) or {}
     verdict = str(payload.get("verdict") or "FAIL").upper()
-    note = f"终审：{verdict}｜{payload.get('note', '')}"
+    issues = payload.get("issues") or []
+    detail = "\n".join(f"[{i.get('severity','?')}] {i.get('problem','')}｜证据：{i.get('evidence','')}"
+                       for i in issues) or str(payload.get("note") or "")
+    if not detail.strip():
+        detail = f"（终审未返回结构化问题清单，原始输出：{(res.text or '')[:400]}）"
+    note = f"终审：{verdict}｜{detail}"
     return ("PASS" if verdict == "PASS" else "FAIL"), note, res.cost_usd
 
 

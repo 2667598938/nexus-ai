@@ -8,6 +8,7 @@ import Evidence from "./components/Evidence.vue";
 import RightPanel from "./components/RightPanel.vue";
 import Providers from "./components/Providers.vue";
 import Team from "./components/Team.vue";
+import Costs from "./components/Costs.vue";
 import { PROJECT_STATUS } from "./theme";
 
 const projects = ref([]);
@@ -63,6 +64,15 @@ async function select(id) {
 
 function connect(id) {
   const conn = new EventSource(`/api/projects/${id}/stream`);
+  // 断线时浏览器会自动重连，但重连期间错过的消息不会自己补回来，
+  // 页面就会缺一截、看起来像"没跑"。重连成功后重新拉一次全量并按 id 合并。
+  conn.onopen = async () => {
+    try {
+      const d = await api.detail(id);
+      detail.value = d;
+      messages.value = mergeMessages(messages.value, d.messages);
+    } catch (e) { /* 拉取失败就等下一次事件 */ }
+  };
   conn.onmessage = (ev) => {
     let e;
     try { e = JSON.parse(ev.data); } catch { return; }
@@ -163,8 +173,39 @@ async function decide(id, approved) {
   }
 }
 
-async function saveTeam(assignments) {
+async function retryTask(taskId) {
   if (!pid.value) return;
+  busy.value = true;
+  error.value = "";
+  try {
+    await api.retryTask(pid.value, taskId);
+    const d = await api.detail(pid.value);
+    detail.value = d;
+    error.value = "已重置该任务，团队正在重试";
+  } catch (e) {
+    const msg = String(e.message || e);
+    // 重试超过 3 轮后端会拒绝（每轮都是真实花钱），这时要求写明理由再发。
+    if (msg.includes("已经人工重试") || msg.includes("409")) {
+      const reason = window.prompt(`${msg}\n\n这次重试要解决什么根因？请写明理由（至少 6 个字）`);
+      if (reason && reason.trim().length >= 6) {
+        try {
+          await api.retryTask(pid.value, taskId, reason.trim());
+          const d = await api.detail(pid.value);
+          detail.value = d;
+          error.value = "已带理由重置，团队正在重试";
+          return;
+        } catch (e2) { error.value = String(e2.message || e2); return; }
+      }
+      error.value = "已取消：未填理由，任务保持原状态";
+      return;
+    }
+    error.value = msg;
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function saveTeam(assignments) {  if (!pid.value) return;
   busy.value = true;
   error.value = "";
   try {
@@ -249,8 +290,9 @@ onUnmounted(() => { if (es.value) es.value.close(); });
 
       <Meeting v-if="view === 'meeting'" :messages="messages" :agents="agents"
                :status="project.status" :running="running" @say="say" />
-      <Board v-if="view === 'board'" :tasks="tasks" :agents="agents" />
+      <Board v-if="view === 'board'" :tasks="tasks" :agents="agents" @retry="retryTask" />
       <Evidence v-if="view === 'evidence'" :pid="pid" />
+      <Costs v-if="view === 'costs'" :pid="pid" />
       <Providers v-if="view === 'providers'" :providers="providers" @refresh="loadProviders" />
       <Team v-if="view === 'team'" :project="project" :agents="agents" :providers="providers"
             :busy="busy" @save="saveTeam" />

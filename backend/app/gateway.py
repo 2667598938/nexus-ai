@@ -52,6 +52,32 @@ def compute_cost(model_prices: dict[str, Any], model: str, pt: int, ct: int) -> 
     return round((pt / 1_000_000) * price_in + (ct / 1_000_000) * price_out, 6)
 
 
+def humanize_error(raw: str, status: int = 0) -> str:
+    """把服务商的英文错误换成"照着做就能解决"的中文，原始信息保留在括号里。
+
+    之前直接把 "Arrearage / overdue-payment" 之类的原文丢给用户，
+    除了让人以为产品坏了，没有任何用处。
+    """
+    low = (raw or "").lower()
+    brief = (raw or "")[:140].replace("\n", " ")
+    if "overdue-payment" in low or "arrearage" in low or "in good standing" in low:
+        return f"账户欠费或未开通，去服务商控制台充值/开通后重试（原文：{brief}）"
+    if "invalidendpointormodel" in low or "model not open" in low or (
+            "model" in low and "does not exist" in low):
+        return f"模型名不存在或你的账号没开通它，点「拉取模型」用服务商返回的名字（原文：{brief}）"
+    if status == 401 or "身份验证失败" in raw or "invalid api key" in low or "incorrect api key" in low:
+        return f"Key 无效或已过期，检查是否复制完整、有无多余空格（原文：{brief}）"
+    if status == 403:
+        return f"这个 Key 没有该模型的权限，去控制台开通或换模型（原文：{brief}）"
+    if status == 429 or "rate limit" in low or "too many requests" in low:
+        return f"触发服务商限流，等几分钟或换模型（原文：{brief}）"
+    if "connection" in low and ("failed" in low or "refused" in low):
+        return f"网络连不上这个地址，检查 base_url 或给后端进程配 HTTP_PROXY（原文：{brief}）"
+    if status >= 500:
+        return f"服务商侧故障，不是你的配置问题，稍后重试（原文：{brief}）"
+    return (raw or "")[:200]
+
+
 class BaseProvider:
     kind = "base"
 
@@ -89,19 +115,45 @@ class OpenAICompat(BaseProvider):
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
+        # DeepSeek 的 flash / v4-pro 默认开思考，8000 token 全被 reasoning_content 吃掉，
+        # 正文是空字符串、finish_reason=length——表现就是"输出被截断"，其实是没写。
+        # 写代码不需要这类长思考，直接关掉。
+        if "deepseek" in (self.base_url or "").lower():
+            payload["thinking"] = {"type": "disabled"}
         started = time.time()
-        async with httpx.AsyncClient(timeout=MAX_CALL_SECONDS) as client:
-            r = await client.post(url, headers=self._headers(), json=payload)
+        try:
+            async with httpx.AsyncClient(timeout=MAX_CALL_SECONDS) as client:
+                r = await client.post(url, headers=self._headers(), json=payload)
+        except httpx.TimeoutException:
+            # httpx 的超时异常 str() 是空的，上层只能看到 "ReadTimeout"。
+            # 这里换成可读文案，用户才知道是等太久、等的是谁。
+            spent = int(time.time() - started)
+            raise GatewayError(
+                f"{self.name}/{model} 超过 {int(MAX_CALL_SECONDS)}s 未返回（已等待 {spent}s）。"
+                f"通常是单次要求产出的内容太多，或该服务商此刻很慢；可拆小任务或稍后重试",
+                status=0, retryable=True,
+            )
+        except httpx.TransportError as e:
+            raise GatewayError(humanize_error(f"{type(e).__name__}: {e}", 0), status=0, retryable=True)
         latency = int((time.time() - started) * 1000)
         if r.status_code >= 400:
             retryable = r.status_code in (408, 429) or r.status_code >= 500
-            raise GatewayError(f"HTTP {r.status_code}: {r.text[:300]}", r.status_code, retryable)
+            raise GatewayError(f"HTTP {r.status_code}｜{humanize_error(r.text, r.status_code)}",
+                               r.status_code, retryable)
         data = r.json()
         choice = (data.get("choices") or [{}])[0]
         text = (choice.get("message") or {}).get("content") or ""
         usage = data.get("usage") or {}
         pt = int(usage.get("prompt_tokens") or estimate_tokens(json.dumps(messages, ensure_ascii=False)))
         ct = int(usage.get("completion_tokens") or estimate_tokens(text))
+        # 正文空但额度用光是"推理吃光预算"，必须说清，否则上层只能报"截断"。
+        if not text.strip() and str(choice.get("finish_reason") or "") == "length":
+            reasoning = len(((choice.get("message") or {}).get("reasoning_content") or ""))
+            raise GatewayError(
+                f"{model} 把 {ct} token 全部用在内部推理上，正文为空（reasoning 约 {reasoning} 字符），"
+                f"finish_reason=length。请调大 max_tokens 或关闭该模型的思考开关",
+                retryable=False,
+            )
         return ChatResult(
             text=text, model=model, provider=self.name, prompt_tokens=pt, completion_tokens=ct,
             cost_usd=compute_cost(self.prices, model, pt, ct), latency_ms=latency,
@@ -120,7 +172,8 @@ class OpenAICompat(BaseProvider):
             async with client.stream("POST", url, headers=self._headers(), json=payload) as r:
                 if r.status_code >= 400:
                     body = (await r.aread()).decode("utf-8", "ignore")
-                    raise GatewayError(f"HTTP {r.status_code}: {body[:300]}", r.status_code, r.status_code in (408, 429) or r.status_code >= 500)
+                    raise GatewayError(f"HTTP {r.status_code}｜{humanize_error(body, r.status_code)}",
+                                       r.status_code, r.status_code in (408, 429) or r.status_code >= 500)
                 async for line in r.aiter_lines():
                     if not line or not line.startswith("data:"):
                         continue
@@ -166,7 +219,8 @@ class Anthropic(BaseProvider):
             r = await client.post(url, headers=headers, json=payload)
         latency = int((time.time() - started) * 1000)
         if r.status_code >= 400:
-            raise GatewayError(f"HTTP {r.status_code}: {r.text[:300]}", r.status_code, r.status_code in (408, 429) or r.status_code >= 500)
+            raise GatewayError(f"HTTP {r.status_code}｜{humanize_error(r.text, r.status_code)}",
+                               r.status_code, r.status_code in (408, 429) or r.status_code >= 500)
         data = r.json()
         text = "".join(b.get("text", "") for b in data.get("content") or [] if b.get("type") == "text")
         usage = data.get("usage") or {}
@@ -196,7 +250,8 @@ class Gemini(BaseProvider):
             r = await client.post(url, params={"key": self.api_key}, json=payload)
         latency = int((time.time() - started) * 1000)
         if r.status_code >= 400:
-            raise GatewayError(f"HTTP {r.status_code}: {r.text[:300]}", r.status_code, r.status_code in (408, 429) or r.status_code >= 500)
+            raise GatewayError(f"HTTP {r.status_code}｜{humanize_error(r.text, r.status_code)}",
+                               r.status_code, r.status_code in (408, 429) or r.status_code >= 500)
         data = r.json()
         cands = data.get("candidates") or []
         text = ""

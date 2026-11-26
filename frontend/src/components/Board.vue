@@ -6,6 +6,7 @@ const props = defineProps({
   tasks: { type: Array, default: () => [] },
   agents: { type: Array, default: () => [] },
 });
+const emit = defineEmits(["retry"]);
 
 const cols = computed(() => [
   { title: "待执行", items: props.tasks.filter((t) => ["PENDING", "READY"].includes(t.status)) },
@@ -53,6 +54,8 @@ function stClass(s) {
           </div>
           <div v-if="t.goal" class="goal">{{ t.goal }}</div>
           <div v-if="t.review_note" class="note">{{ t.review_note.slice(0, 220) }}</div>
+          <button v-if="['FAILED', 'BLOCKED', 'REWORK', 'CANCELLED', 'WAITING_APPROVAL'].includes(t.status)"
+                  class="sm" style="margin-top: 7px" @click="emit('retry', t.id)">重试这个任务</button>
         </div>
       </div>
     </div>

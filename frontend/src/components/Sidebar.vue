@@ -23,6 +23,7 @@ const NAV = [
   { key: "meeting", label: "协作会议室", ico: "◆" },
   { key: "board", label: "任务看板", ico: "▤" },
   { key: "evidence", label: "文件与证据", ico: "▧" },
+  { key: "costs", label: "调用明细", ico: "◎" },
 ];
 const PLATFORM = [
   { key: "providers", label: "模型接入", ico: "⊕" },

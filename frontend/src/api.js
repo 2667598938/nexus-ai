@@ -37,7 +37,11 @@ export const api = {
   deleteProvider: (id) => req(`/providers/${id}`, { method: "DELETE" }),
   testProvider: (id, model = "") =>
     req(`/providers/${id}/test`, { method: "POST", body: JSON.stringify({ model }) }),
+  discoverModels: (id) => req(`/providers/${id}/models`),
   saveTeam: (id, assignments) =>
     req(`/projects/${id}/team`, { method: "PUT", body: JSON.stringify({ assignments }) }),
+  retryTask: (pid, taskId, reason = "") =>
+    req(`/projects/${pid}/tasks/${taskId}/retry`, { method: "POST", body: JSON.stringify({ reason }) }),
+  costs: (id) => req(`/projects/${id}/costs`),
   meta: () => req("/meta"),
 };

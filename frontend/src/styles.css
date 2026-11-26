@@ -396,6 +396,28 @@ pre.code {
 .prov-test { margin-top: 7px; border-radius: 5px; padding: 5px 8px; font-size: 11px; line-height: 1.55; font-family: var(--mono); }
 .prov-test.ok { background: #10201a; border: 1px solid #1e4d3c; color: #9ef0ce; }
 .prov-test.bad { background: #1e1216; border: 1px solid #4a2530; color: #f6b4b4; word-break: break-all; }
+.prov-test.disc { max-height: 168px; overflow: auto; }
+.prov-test.disc .faint { display: block; margin-bottom: 5px; }
+.model-chip.pick { cursor: pointer; transition: border-color .12s, color .12s; }
+.model-chip.pick:hover { border-color: var(--accent); color: #dfe3ff; }
+
+.cost-cards { display: flex; gap: 10px; margin-top: 14px; }
+.cost-card {
+  flex: 1; border: 1px solid var(--border); background: var(--card); border-radius: var(--r-lg);
+  padding: 10px 12px; display: flex; flex-direction: column; gap: 4px;
+}
+.cost-card b { font-size: 18px; font-family: var(--mono); color: #e7ecf7; letter-spacing: -.02em; }
+.cost-table {
+  width: 100%; border-collapse: collapse; font-size: 11.5px;
+  border: 1px solid var(--border); border-radius: var(--r-lg); overflow: hidden;
+}
+.cost-table th {
+  text-align: left; font-weight: 500; color: var(--faint); font-size: 10.5px;
+  padding: 7px 10px; background: var(--surface); border-bottom: 1px solid var(--border);
+}
+.cost-table td { padding: 6px 10px; border-bottom: 1px solid #1b202a; color: #c7cfdd; }
+.cost-table tr:last-child td { border-bottom: none; }
+.cost-table .mono { font-family: var(--mono); font-size: 10.5px; color: #93a0b8; }
 
 .add-card {
   border: 1px solid var(--border); background: var(--surface); border-radius: var(--r-lg);

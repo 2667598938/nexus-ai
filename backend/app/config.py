@@ -24,7 +24,7 @@ DB_PATH = DATA_DIR / "nexus.db"
 DB_URL = f"sqlite:///{DB_PATH.as_posix()}"
 
 # 单次模型调用的硬上限，防止失控
-MAX_CALL_SECONDS = float(os.getenv("NEXUS_MAX_CALL_SECONDS", "120"))
+MAX_CALL_SECONDS = float(os.getenv("NEXUS_MAX_CALL_SECONDS", "240"))
 MAX_TOKENS_DEFAULT = int(os.getenv("NEXUS_MAX_TOKENS", "2048"))
 # 单项目单轮自动推进最多调用的模型次数（防无限循环）
 MAX_AUTO_CALLS = int(os.getenv("NEXUS_MAX_AUTO_CALLS", "400"))

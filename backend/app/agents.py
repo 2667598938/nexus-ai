@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import os
+import platform
 from typing import Any
 
 from sqlalchemy import select
@@ -14,6 +16,18 @@ from .db import Agent, Decision, MemoryEntry, Message, Project, Task, new_id
 from .gateway import BaseProvider, ChatResult, GatewayError, chat_with_retry
 
 CONTEXT_CHAR_BUDGET = 9000
+
+# 真实模型不知道自己在哪台机器上跑。不显式告诉它，它会写出 grep、ls、sed 这类
+# Unix 命令，在本机 Windows 上必然失败，然后被审查判 FAIL —— 这是实测踩到的坑。
+_IS_WINDOWS = os.name == "nt"
+_RUNTIME_NOTE = (
+    f"【运行环境·必须遵守】{platform.system()} {platform.machine()}，"
+    f"命令由 {'cmd.exe' if _IS_WINDOWS else '/bin/sh'} 执行，工作目录就是项目根目录。"
+    + ("本机是 Windows：禁止使用 grep / sed / awk / bash / ls / cat / rm / mkdir -p 等 Unix 命令。"
+       "等价写法请用 findstr、type、dir、copy、del、mkdir、node -e、python -c。"
+       "路径用反斜杠或直接用相对路径的正斜杠均可，但不要写 /tmp、/usr 这类 Unix 路径。"
+       if _IS_WINDOWS else "")
+)
 
 
 class BudgetExceeded(Exception):
@@ -57,6 +71,7 @@ TEAM_TEMPLATE: list[dict[str, Any]] = [
             "你是开发工程师，负责真实产出可运行的文件，而不是给出代码片段建议。\n"
             "默认输出 JSON：{\"summary\":\"一句话说明\",\"files\":[{\"path\":\"相对路径\",\"content\":\"完整文件内容\"}]}。\n"
             "path 必须是项目工作目录内的相对路径，禁止绝对路径、禁止 .. 穿越、禁止访问项目外文件。\n"
+            "受输出长度限制：代码要精简，单文件控制在 150 行以内，不写注释、不写测试代码、不写示例数据以外的多余功能。\n"
             "如果被分配测试命令，输出 {\"command\":\"...\",\"expect_exit\":0}。"
         ),
     },
@@ -143,7 +158,7 @@ def build_messages(
     session_id: str = "", instruction: str = "", extra: str = "",
 ) -> list[dict[str, str]]:
     """四层上下文：私有 + 团队共享 + 项目长期 + 任务。总长度受 CONTEXT_CHAR_BUDGET 约束。"""
-    parts_shared: list[str] = [f"项目：{project.name}\n需求：{project.brief}"]
+    parts_shared: list[str] = [_RUNTIME_NOTE, f"项目：{project.name}\n需求：{project.brief}"]
     if project.constraints:
         parts_shared.append(f"约束：{project.constraints}")
     dec = frozen_decisions(db, project.id)

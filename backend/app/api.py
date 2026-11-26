@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -117,6 +118,39 @@ def create_provider(body: ProviderIn, db: Session = Depends(get_db)):
             "models": p.models}
 
 
+@router.get("/providers/{provider_id}/models")
+async def discover_provider_models(provider_id: str, db: Session = Depends(get_db)):
+    """用已存 Key 调服务商的 /models，把可用模型名单拿回来。
+
+    没有这个接口时，用户只能自己猜模型名（实测有人填成 "1"），
+    猜错的代价是跑一轮真实项目才发现，太贵。
+    """
+    p = db.get(Provider, provider_id)
+    if not p:
+        raise HTTPException(404, "服务商不存在")
+    if p.kind == "mock":
+        return {"ok": True, "models": list((p.models or {}).keys()), "note": "本地模拟器没有远端模型列表"}
+    key = decrypt_secret(p.api_key_enc)
+    if not key:
+        return {"ok": False, "error": "这个服务商还没填 Key", "models": []}
+    url = p.base_url.rstrip("/") + "/models"
+    headers = {"Authorization": f"Bearer {key}"}
+    if p.kind == "anthropic":
+        headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    try:
+        async with httpx.AsyncClient(timeout=25) as c:
+            r = await c.get(url, headers=headers)
+        if r.status_code >= 400:
+            return {"ok": False, "status": r.status_code, "error": r.text[:300], "models": []}
+        payload = r.json()
+        items = payload.get("data") or payload.get("models") or []
+        ids = sorted({str(m.get("id") or m.get("name") or "").strip()
+                      for m in items if isinstance(m, dict)} - {""})
+        return {"ok": True, "count": len(ids), "models": ids}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e)[:300], "models": []}
+
+
 @router.post("/providers/{provider_id}/test")
 async def test_provider(provider_id: str, body: TestIn | None = None, db: Session = Depends(get_db)):
     p = db.get(Provider, provider_id)
@@ -177,6 +211,24 @@ def delete_provider(provider_id: str, db: Session = Depends(get_db)):
 
 
 # ---------- 项目 ----------
+def _assert_priced(prov: Provider, model: str) -> None:
+    """单价为 0 的服务商不允许进团队。
+
+    compute_cost 按单价算钱，单价 0 时每次调用成本恒为 0，spent_usd 永远不涨，
+    「预算耗尽」这条闸门就永远不会触发——页面显示"已花 $0.00"，账户在真实扣费。
+    这是最危险的一种"看起来正常"。
+    """
+    if prov.kind == "mock":
+        return
+    price = (prov.models or {}).get(model) or {}
+    if not (float(price.get("in") or 0.0) or float(price.get("out") or 0.0)):
+        raise HTTPException(
+            400,
+            f"{prov.name}/{model} 的单价还是 0：预算闸门永远不会触发，项目会无上限扣你的账户。"
+            f"先到「模型接入」把这个模型的输入/输出单价改成服务商官网的真实价格，再绑定它",
+        )
+
+
 @router.post("/projects")
 def create_project(body: ProjectIn, db: Session = Depends(get_db)):
     pids = body.provider_ids
@@ -205,6 +257,7 @@ def create_project(body: ProjectIn, db: Session = Depends(get_db)):
             continue
         if asg.model not in (prov.models or {}):
             raise HTTPException(400, f"{prov.name} 未配置模型 {asg.model} 的价格")
+        _assert_priced(prov, asg.model)
         a.provider_id = prov.id
         a.model = asg.model
     db.commit()
@@ -228,6 +281,7 @@ def set_team(project_id: str, body: TeamIn, db: Session = Depends(get_db)):
         if asg.model not in (prov.models or {}):
             raise HTTPException(400, f"{prov.name} 没有配置模型 {asg.model} 的价格，"
                                      f"先在「模型接入」里补上再绑定")
+        _assert_priced(prov, asg.model)
         if a.provider_id != prov.id or a.model != asg.model:
             changed.append(f"{a.name}（{a.role}）→ {prov.name}/{asg.model}")
             a.provider_id = prov.id
@@ -237,6 +291,51 @@ def set_team(project_id: str, body: TeamIn, db: Session = Depends(get_db)):
         add_audit(db, p.id, "user", "team.rebind", "；".join(changed)[:1000])
         db.commit()
     return {"ok": True, "changed": changed, "running": p.status == "running"}
+
+
+class RetryIn(BaseModel):
+    reason: str = ""
+
+
+@router.post("/projects/{project_id}/tasks/{task_id}/retry")
+async def retry_task(project_id: str, task_id: str, body: RetryIn | None = None,
+                     db: Session = Depends(get_db)):
+    """人工把失败/阻塞/返工的任务重置为可执行，并把项目重新推进。
+
+    每点一次就是一轮真实模型调用。attempts 会被归零，所以必须用独立的人工重试计数
+    兜住——否则连点几次就等于无限重试，页面不会有任何阻拦。
+    """
+    p = _pid(project_id, db)
+    t = db.get(Task, task_id)
+    if not t or t.project_id != p.id:
+        raise HTTPException(404, "任务不存在")
+    if t.status not in ("FAILED", "BLOCKED", "WAITING_APPROVAL", "REWORK", "CANCELLED"):
+        raise HTTPException(400, f"任务当前状态是 {t.status}，只有失败/阻塞/返工/取消的任务可以重试")
+    prev_retries = sum(
+        1 for r in db.scalars(select(AuditLog).where(
+            AuditLog.project_id == p.id, AuditLog.action == "task.retry")).all()
+        if task_id in (r.detail or "")
+    )
+    reason = (body.reason if body else "").strip()
+    if prev_retries >= 3 and len(reason) < 6:
+        raise HTTPException(
+            409,
+            f"这个任务已经人工重试过 {prev_retries} 轮，每轮都会真实调用模型。"
+            f"再重试需要写明理由（请求体 reason，至少 6 个字），确认这次改动能解决根因",
+        )
+    prev = (t.review_note or "")[:300]
+    t.status = "READY"
+    t.attempts = 0
+    t.review_note = (f"人工重置后重试。上一轮结论：{prev}")[:800]
+    p.status = "running"
+    p.emergency_stop = False
+    db.commit()
+    add_audit(db, p.id, "user", "task.retry",
+              f"{t.title}｜{t.id}｜→ READY（attempts 归零）｜第 {prev_retries + 1} 轮人工重试"
+              f"｜理由：{reason[:80] if reason else '未填'}｜上一轮：{prev[:100]}")
+    db.commit()
+    engine.start_run(p.id)
+    return {"ok": True, "task": t.title, "status": "READY"}
 
 
 @router.get("/projects")
@@ -469,6 +568,45 @@ def toolcalls(project_id: str, db: Session = Depends(get_db)):
     return [{"id": t.id, "tool": t.tool, "args": t.args, "ok": t.ok, "exit_code": t.exit_code,
              "stdout": t.stdout[-600:], "stderr": t.stderr[-600:], "duration_ms": t.duration_ms,
              "created_at": t.created_at.isoformat()} for t in rows]
+
+
+@router.get("/projects/{project_id}/costs")
+def costs(project_id: str, limit: int = Query(200, ge=1, le=500), db: Session = Depends(get_db)):
+    """每一次模型调用的 token 与金额明细，用来核账。
+
+    只有总额时，用户无法判断钱花在谁身上、哪一次烧得多。
+    mock 服务商单价为 0，这里照样列出调用，但金额是 0，不做假账。
+    """
+    p = _pid(project_id, db)
+    rows = db.scalars(
+        select(Message)
+        .where(Message.project_id == p.id,
+               (Message.prompt_tokens + Message.completion_tokens) > 0)
+        .order_by(Message.created_at.desc()).limit(limit)
+    ).all()
+    items = [{
+        "id": m.id, "agent": m.sender_name, "type": m.msg_type, "model": m.model or "-",
+        "prompt_tokens": m.prompt_tokens, "completion_tokens": m.completion_tokens,
+        "total_tokens": m.prompt_tokens + m.completion_tokens,
+        "cost_usd": m.cost_usd, "task_id": m.task_id,
+        "created_at": m.created_at.isoformat(),
+    } for m in rows]
+    by_agent: dict[str, dict[str, float]] = {}
+    for m in rows:
+        d = by_agent.setdefault(m.sender_name or "-", {"calls": 0, "tokens": 0, "cost": 0.0})
+        d["calls"] += 1
+        d["tokens"] += m.prompt_tokens + m.completion_tokens
+        d["cost"] += m.cost_usd
+    return {
+        "items": items,
+        "calls": len(rows),
+        "total_tokens": sum(i["total_tokens"] for i in items),
+        "total_usd": round(sum(i["cost_usd"] for i in items), 6),
+        "by_agent": sorted(
+            ({"agent": k, **v} for k, v in by_agent.items()),
+            key=lambda x: -x["cost"]),
+        "provider_mix": sorted({i["model"] for i in items}),
+    }
 
 
 @router.get("/projects/{project_id}/usage")
