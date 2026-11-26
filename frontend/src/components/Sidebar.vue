@@ -6,9 +6,8 @@ const props = defineProps({
   projects: { type: Array, default: () => [] },
   pid: { type: String, default: "" },
   agents: { type: Array, default: () => [] },
-  view: { type: String, default: "meeting" },
 });
-defineEmits(["select", "view"]);
+defineEmits(["select"]);
 
 const current = computed(() => props.projects.find((p) => p.id === props.pid) || null);
 const DOT = {
@@ -19,16 +18,6 @@ function pctOf(p) {
   const t = p.tasks_total || 0;
   return t ? Math.round(((p.tasks_done || 0) / t) * 100) : 0;
 }
-const NAV = [
-  { key: "meeting", label: "协作会议室", ico: "◆" },
-  { key: "board", label: "任务看板", ico: "▤" },
-  { key: "evidence", label: "文件与证据", ico: "▧" },
-  { key: "costs", label: "调用明细", ico: "◎" },
-];
-const PLATFORM = [
-  { key: "providers", label: "模型接入", ico: "⊕" },
-  { key: "team", label: "团队配置", ico: "⇄" },
-];
 </script>
 
 <template>
@@ -45,21 +34,6 @@ const PLATFORM = [
       <div class="mini"><i :style="{ width: pctOf(p) + '%' }"></i></div>
     </div>
     <div v-if="!projects.length" class="empty">还没有项目</div>
-
-    <div class="side-label"><span>视图</span></div>
-    <div v-for="n in NAV" :key="n.key" class="nav-item" :class="{ active: view === n.key }"
-         @click="$emit('view', n.key)">
-      <span class="ico">{{ n.ico }}</span>
-      <span>{{ n.label }}</span>
-      <span v-if="n.key === 'board' && current" class="count">{{ current.tasks_total }}</span>
-    </div>
-
-    <div class="side-label"><span>平台</span></div>
-    <div v-for="n in PLATFORM" :key="n.key" class="nav-item" :class="{ active: view === n.key }"
-         @click="$emit('view', n.key)">
-      <span class="ico">{{ n.ico }}</span>
-      <span>{{ n.label }}</span>
-    </div>
 
     <div class="side-label"><span>AI 研发团队</span><span>{{ agents.length }}</span></div>
     <div v-for="a in agents" :key="a.id" class="member">

@@ -267,20 +267,24 @@ onUnmounted(() => { if (es.value) es.value.close(); });
     </button>
     <button v-if="project && project.status === 'running'" :disabled="busy" @click="act('pause')">暂停</button>
     <button v-if="project && project.emergency_stop" :disabled="busy" @click="act('unlock')">解除急停</button>
-    <button v-if="project" class="danger" :disabled="busy || project.emergency_stop" @click="act('stop')">停止全部</button>
+    <button v-if="project && ['draft','running','paused','blocked'].includes(project.status)"
+            class="danger" :disabled="busy || project.emergency_stop" @click="act('stop')">停止全部</button>
   </div>
 
   <div v-if="project" class="workspace">
-    <Sidebar :projects="projects" :pid="pid" :agents="agents" :view="view"
-             @select="select" @view="view = $event" />
+    <Sidebar :projects="projects" :pid="pid" :agents="agents"
+             @select="select" />
 
     <div class="main">
       <div class="tabs">
         <button :class="{ on: view === 'meeting' }" @click="view = 'meeting'">协作会议室</button>
         <button :class="{ on: view === 'board' }" @click="view = 'board'">任务看板</button>
         <button :class="{ on: view === 'evidence' }" @click="view = 'evidence'">文件与证据</button>
+        <button :class="{ on: view === 'costs' }" @click="view = 'costs'">调用明细</button>
         <div class="line"></div>
-        <span style="font-size:10.5px;color:var(--faint)">{{ tasks.length }} 任务 · {{ messages.length }} 条记录</span>
+        <button :class="{ on: view === 'providers' }" @click="view = 'providers'">模型接入</button>
+        <button :class="{ on: view === 'team' }" @click="view = 'team'">团队配置</button>
+        <span class="tab-meta">{{ tasks.length }} 任务 · {{ messages.length }} 条记录</span>
       </div>
 
       <div v-if="error" class="banner">

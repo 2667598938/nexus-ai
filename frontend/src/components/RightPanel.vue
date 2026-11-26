@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from "vue";
-import { STATUS_TEXT, PROJECT_STATUS, agentColor, agentFor } from "../theme";
+import { STATUS_TEXT, PROJECT_STATUS } from "../theme";
 
 const props = defineProps({
   project: { type: Object, required: true },
@@ -24,7 +24,6 @@ const budgetPct = computed(() => {
 const budgetClass = computed(() => (budgetPct.value >= 90 ? "err" : budgetPct.value >= 60 ? "warn" : "ok"));
 const canStart = computed(() => ["draft", "paused", "blocked"].includes(props.project.status) && !props.project.emergency_stop);
 const pendingApprovals = computed(() => props.approvals.filter((a) => a.status === "pending"));
-const runningAgents = computed(() => props.agents.filter((a) => a.key !== "lead"));
 </script>
 
 <template>
@@ -55,7 +54,7 @@ const runningAgents = computed(() => props.agents.filter((a) => a.key !== "lead"
           <div class="s">{{ STATUS_TEXT[t.status] }} · 尝试 {{ t.attempts }}/{{ t.max_attempts }}</div>
         </div>
       </div>
-      <div v-else class="empty">没有正在执行的任务</div>
+      <div v-else class="faint" style="padding:1px 0">没有正在执行的任务</div>
     </div>
 
     <div class="sect">
@@ -85,15 +84,6 @@ const runningAgents = computed(() => props.agents.filter((a) => a.key !== "lead"
           <button class="primary sm" @click="$emit('decide', a.id, true)">批准继续</button>
           <button class="danger sm" @click="$emit('decide', a.id, false)">驳回</button>
         </div>
-      </div>
-    </div>
-
-    <div class="sect">
-      <div class="sh"><span>团队</span><span class="x">6 角色</span></div>
-      <div v-for="a in runningAgents" :key="a.id" style="display:flex;align-items:center;gap:6px;padding:2px 0">
-        <span class="avatar" :style="{ background: agentColor(a) }">{{ a.name.slice(-1) }}</span>
-        <span style="font-size:11px;color:var(--muted)">{{ a.name }}</span>
-        <span style="margin-left:auto;font-size:9.5px;color:var(--faint);font-family:var(--mono)">{{ a.model }}</span>
       </div>
     </div>
 
