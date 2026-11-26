@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from "vue";
-import { agentFor, agentColor, STATUS_TEXT } from "../theme";
+import { agentFor, STATUS_TEXT } from "../theme";
 
 const props = defineProps({
   tasks: { type: Array, default: () => [] },
@@ -22,30 +22,39 @@ function review(t) {
   const a = agentFor(props.agents, t.reviewer_id);
   return a ? a.name : "无";
 }
+function stClass(s) {
+  return { COMPLETED: "ok", RUNNING: "warn", REWORK: "bad", FAILED: "bad", READY: "" , PENDING: ""}[s] || "";
+}
 </script>
 
 <template>
   <div class="board">
-    <div class="board-grid">
+    <div v-if="!tasks.length" class="empty" style="padding:60px 0">
+      任务尚未拆解 —— 启动项目后由项目负责人自动拆解并派工
+    </div>
+    <div v-else class="board-grid">
       <div v-for="c in cols" :key="c.title">
-        <div class="col-title">{{ c.title }} <span style="color:#6b7280">{{ c.items.length }}</span></div>
-        <div v-if="!c.items.length" class="empty" style="padding:12px 0">—</div>
-        <div v-for="t in c.items" :key="t.id" class="card">
+        <div class="col-head">
+          <span>{{ c.title }}</span>
+          <span class="n">{{ c.items.length }}</span>
+        </div>
+        <div v-if="!c.items.length" class="empty-col">暂无任务</div>
+        <div v-for="t in c.items" :key="t.id" class="card" :class="'st-' + t.status">
           <h4>{{ t.title }}</h4>
           <div class="tags">
-            <span class="badge" :class="t.status">{{ STATUS_TEXT[t.status] || t.status }}</span>
+            <span class="tag" :class="stClass(t.status)">{{ STATUS_TEXT[t.status] || t.status }}</span>
+            <span class="tag">P{{ t.priority ?? 2 }}</span>
+            <span class="tag" :class="{ warn: (t.attempts || 0) > 1 }">尝试 {{ t.attempts || 0 }}/{{ t.max_attempts || 3 }}</span>
+          </div>
+          <div class="tags" style="margin-top:4px;font-size:10px;color:var(--faint)">
             <span>执行 {{ owner(t) }}</span>
+            <span>·</span>
             <span>审查 {{ review(t) }}</span>
-            <span v-if="t.attempts">尝试 {{ t.attempts }}/{{ t.max_attempts }}</span>
-            <span v-if="t.deps && t.deps.length">依赖 {{ t.deps.length }}</span>
           </div>
-        <div v-if="t.goal" style="margin-top:6px;color:#6b7280;font-size:11px">{{ t.goal }}</div>
-          <div v-if="t.review_note" style="margin-top:6px;color:var(--warn);font-size:11px;white-space:pre-wrap">
-            {{ t.review_note.slice(0, 160) }}
-          </div>
+          <div v-if="t.goal" class="goal">{{ t.goal }}</div>
+          <div v-if="t.review_note" class="note">{{ t.review_note.slice(0, 220) }}</div>
         </div>
       </div>
     </div>
-    <div v-if="!tasks.length" class="empty">任务尚未拆解。启动项目后由项目负责人自动拆解。</div>
   </div>
 </template>

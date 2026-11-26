@@ -1,11 +1,12 @@
 <script setup>
 import { computed } from "vue";
-import { STATUS_TEXT, PROJECT_STATUS } from "../theme";
+import { STATUS_TEXT, PROJECT_STATUS, agentColor, agentFor } from "../theme";
 
 const props = defineProps({
   project: { type: Object, required: true },
   tasks: { type: Array, default: () => [] },
   approvals: { type: Array, default: () => [] },
+  agents: { type: Array, default: () => [] },
   busy: { type: Boolean, default: false },
 });
 const emit = defineEmits(["act", "decide"]);
@@ -14,6 +15,7 @@ const done = computed(() => props.tasks.filter((t) => t.status === "COMPLETED").
 const total = computed(() => props.tasks.length);
 const pct = computed(() => (total.value ? Math.round((done.value / total.value) * 100) : 0));
 const running = computed(() => props.tasks.filter((t) => t.status === "RUNNING"));
+const rework = computed(() => props.tasks.filter((t) => t.status === "REWORK" || (t.attempts || 0) > 1));
 const budgetPct = computed(() => {
   const p = props.project;
   if (!p || !p.budget_usd) return 0;
@@ -22,67 +24,81 @@ const budgetPct = computed(() => {
 const budgetClass = computed(() => (budgetPct.value >= 90 ? "err" : budgetPct.value >= 60 ? "warn" : "ok"));
 const canStart = computed(() => ["draft", "paused", "blocked"].includes(props.project.status) && !props.project.emergency_stop);
 const pendingApprovals = computed(() => props.approvals.filter((a) => a.status === "pending"));
+const runningAgents = computed(() => props.agents.filter((a) => a.key !== "lead"));
 </script>
 
 <template>
   <aside class="right">
-    <h3 class="panel-title">项目执行状态</h3>
-    <div class="stat">
-      <span>已验收任务</span>
-      <b>{{ done }} / {{ total }}</b>
+    <div class="panel-h">
+      <h3>执行状态</h3>
+      <span class="x">{{ PROJECT_STATUS[project.status] || project.status }}</span>
     </div>
-    <div class="bar" :class="pct >= 100 ? 'ok' : ''"><i :style="{ width: pct + '%' }"></i></div>
-    <div style="font-size:11px;color:#6b7280;margin-top:4px">{{ pct }}% · {{ PROJECT_STATUS[project.status] || project.status }}</div>
 
-    <div class="section">
-      <div class="stat"><span>当前任务</span></div>
+    <div class="sect">
+      <div class="sh"><span>已验收</span><span class="x">{{ pct }}%</span></div>
+      <div style="display:flex;align-items:baseline;gap:5px">
+        <span class="budget-num">{{ done }}</span>
+        <small style="color:var(--faint);font-family:var(--mono)">/ {{ total }}</small>
+      </div>
+      <div class="bar" :class="pct >= 100 ? 'ok' : ''"><i :style="{ width: pct + '%' }"></i></div>
+      <div style="display:flex;justify-content:space-between;font-size:10px;color:var(--faint);margin-top:2px">
+        <span>返工 {{ rework.length }}</span>
+        <span>执行中 {{ running.length }}</span>
+      </div>
+    </div>
+
+    <div class="sect">
+      <div class="sh"><span>当前任务</span><span class="x">{{ running.length ? "进行中" : "空闲" }}</span></div>
       <div v-if="running.length">
         <div v-for="t in running" :key="t.id" class="task-mini">
           <div class="t">{{ t.title }}</div>
           <div class="s">{{ STATUS_TEXT[t.status] }} · 尝试 {{ t.attempts }}/{{ t.max_attempts }}</div>
         </div>
       </div>
-      <div v-else class="empty" style="padding:10px 0">空闲</div>
+      <div v-else class="empty">没有正在执行的任务</div>
     </div>
 
-    <div class="section">
-      <div class="stat"><span>API 预算</span></div>
-      <div class="budget-big">
+    <div class="sect">
+      <div class="sh"><span>模型调用预算</span><span class="x">USD</span></div>
+      <div class="budget-num">
         ${{ (project.spent_usd || 0).toFixed(4) }}
         <small>/ ${{ (project.budget_usd || 0).toFixed(2) }}</small>
       </div>
-      <div class="bar" :class="budgetClass" style="margin-top:6px"><i :style="{ width: budgetPct + '%' }"></i></div>
-      <div style="font-size:11px;color:#6b7280;margin-top:4px">
-        已预留 ${{ (project.reserved_usd || 0).toFixed(4) }}
+      <div class="bar" :class="budgetClass"><i :style="{ width: budgetPct + '%' }"></i></div>
+      <div class="kv">
+        <span>已预留</span><b>${{ (project.reserved_usd || 0).toFixed(4) }}</b>
+      </div>
+      <div class="kv" style="margin-top:2px">
+        <span>剩余</span>
+        <b :style="{ color: budgetPct >= 90 ? 'var(--err)' : 'var(--text)' }">
+          ${{ Math.max(0, (project.budget_usd || 0) - (project.spent_usd || 0)).toFixed(4) }}
+        </b>
       </div>
     </div>
 
-    <div v-if="pendingApprovals.length" class="section">
-      <div class="stat"><span>需要你决定</span><b style="color:var(--warn)">{{ pendingApprovals.length }}</b></div>
+    <div v-if="pendingApprovals.length" class="sect" style="border-color:#4a3a1e">
+      <div class="sh"><span style="color:var(--warn)">需要你决定</span><span class="x">{{ pendingApprovals.length }}</span></div>
       <div v-for="a in pendingApprovals" :key="a.id" class="approval">
-        <div class="r">{{ a.kind === 'budget' ? '预算中止' : a.kind === 'task_failed' ? '任务失败' : a.kind }}</div>
-        <div style="color:#c9cdd6">{{ a.reason }}</div>
+        <div class="k">{{ a.kind === 'budget' ? '预算中止' : a.kind === 'task_failed' ? '任务失败' : a.kind }}</div>
+        <div class="r">{{ a.reason }}</div>
         <div class="btns">
-          <button class="primary" @click="$emit('decide', a.id, true)">批准继续</button>
-          <button class="danger" @click="$emit('decide', a.id, false)">驳回</button>
+          <button class="primary sm" @click="$emit('decide', a.id, true)">批准继续</button>
+          <button class="danger sm" @click="$emit('decide', a.id, false)">驳回</button>
         </div>
       </div>
     </div>
 
-    <div class="section">
-      <div class="stat"><span>控制</span></div>
-      <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px">
-        <button v-if="canStart" class="primary" :disabled="busy" @click="$emit('act', project.status === 'paused' ? 'resume' : 'start')">
-          {{ project.status === 'draft' ? '启动自动推进' : '继续推进' }}
-        </button>
-        <button v-if="project.status === 'running'" :disabled="busy" @click="$emit('act', 'pause')">暂停项目</button>
-        <button v-if="project.emergency_stop" :disabled="busy" @click="$emit('act', 'unlock')">解除急停</button>
-        <button class="danger" :disabled="busy || project.emergency_stop" @click="$emit('act', 'stop')">⏹ 停止所有智能体</button>
+    <div class="sect">
+      <div class="sh"><span>团队</span><span class="x">6 角色</span></div>
+      <div v-for="a in runningAgents" :key="a.id" style="display:flex;align-items:center;gap:6px;padding:2px 0">
+        <span class="avatar" :style="{ background: agentColor(a) }">{{ a.name.slice(-1) }}</span>
+        <span style="font-size:11px;color:var(--muted)">{{ a.name }}</span>
+        <span style="margin-left:auto;font-size:9.5px;color:var(--faint);font-family:var(--mono)">{{ a.model }}</span>
       </div>
     </div>
 
-    <div class="section" style="font-size:11px;color:#6b7280">
-      所有模型调用、文件写入与命令执行都会落库审计；验收以测试退出码与审查结论为准，不采信智能体自述。
+    <div class="foot-note">
+      所有模型调用、文件写入与命令执行都落库审计。验收以测试退出码与独立审查结论为准，不采信智能体自述。
     </div>
   </aside>
 </template>

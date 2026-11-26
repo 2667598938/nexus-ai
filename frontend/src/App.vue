@@ -21,6 +21,13 @@ const project = computed(() => detail.value?.project || null);
 const agents = computed(() => detail.value?.agents || []);
 const tasks = computed(() => (detail.value?.tasks || []).slice().sort(byPriority));
 const approvals = computed(() => detail.value?.approvals || []);
+const running = computed(() => project.value?.status === "running");
+const canStart = computed(() => project.value && ["draft", "paused", "blocked"].includes(project.value.status) && !project.value.emergency_stop);
+const spentPct = computed(() => {
+  const p = project.value;
+  if (!p || !p.budget_usd) return 0;
+  return Math.min(100, Math.round(((p.spent_usd || 0) / p.budget_usd) * 100));
+});
 
 function byPriority(a, b) {
   return (a.priority ?? 2) - (b.priority ?? 2);
@@ -47,7 +54,7 @@ function connect(id) {
     try { e = JSON.parse(ev.data); } catch { return; }
     handle(e);
   };
-  conn.onerror = () => { /* EventSource 会自动重连 */ };
+  conn.onerror = () => {};
   es.value = conn;
 }
 
@@ -58,9 +65,10 @@ function handle(e) {
     messages.value.push({
       id: e.id, sender_name: e.agent, msg_type: e.msg_type, content: e.content,
       model: e.model, cost_usd: e.cost || 0, tokens: e.tokens || 0,
+      created_at: new Date().toISOString(),
       sender_agent_id: agentKeyToId(e.agent),
     });
-    scrollBottom();
+    if (view.value === "meeting") scrollBottom();
   } else if (e.type === "task:update") {
     const t = tasks.value.find((x) => x.id === e.id);
     if (t) t.status = e.status;
@@ -121,6 +129,11 @@ async function say(text) {
   if (!pid.value || !text.trim()) return;
   try {
     await api.say(pid.value, text.trim());
+    messages.value.push({
+      id: "local-" + Date.now(), sender_name: "你", msg_type: "status_update",
+      content: text.trim(), sender_agent_id: "user", created_at: new Date().toISOString(),
+    });
+    scrollBottom();
   } catch (e) {
     error.value = String(e.message || e);
   }
@@ -136,7 +149,6 @@ async function decide(id, approved) {
   }
 }
 
-/* ---------- 新建项目 ---------- */
 const form = ref({ name: "", brief: "", constraints: "", budget_usd: 1.0 });
 
 async function createProject() {
@@ -166,14 +178,25 @@ onUnmounted(() => { if (es.value) es.value.close(); });
 
 <template>
   <div class="topbar">
-    <div class="brand">NEXUS<span>.</span>AI</div>
-    <div class="crumb" v-if="project">项目 / {{ project.name }}</div>
+    <div class="brand"><span class="mark">N</span>NEXUS<span class="dim">AI</span></div>
+    <div class="sep"></div>
+    <div v-if="project" class="crumb">项目 <b>{{ project.name }}</b></div>
     <div class="spacer"></div>
-    <div v-if="project" style="font-size:12px;color:var(--sub)">
-      <span class="dot" :class="project.status"></span>
-      {{ PROJECT_STATUS[project.status] || project.status }}
-      <span v-if="project.emergency_stop" style="color:var(--err)"> · 已急停</span>
+
+    <div v-if="project" class="budget-chip">
+      预算 <b>${{ (project.spent_usd || 0).toFixed(4) }}</b> / ${{ (project.budget_usd || 0).toFixed(2) }}
+      <span style="color:var(--faint)">{{ spentPct }}%</span>
     </div>
+    <span v-if="project" class="status-pill" :class="project.status">
+      <span class="dot"></span>{{ PROJECT_STATUS[project.status] || project.status }}
+    </span>
+
+    <button v-if="canStart" class="primary" :disabled="busy" @click="act(project.status === 'paused' ? 'resume' : 'start')">
+      {{ project.status === 'draft' ? '启动' : '继续' }}
+    </button>
+    <button v-if="project && project.status === 'running'" :disabled="busy" @click="act('pause')">暂停</button>
+    <button v-if="project && project.emergency_stop" :disabled="busy" @click="act('unlock')">解除急停</button>
+    <button v-if="project" class="danger" :disabled="busy || project.emergency_stop" @click="act('stop')">停止全部</button>
   </div>
 
   <div v-if="project" class="workspace">
@@ -181,36 +204,49 @@ onUnmounted(() => { if (es.value) es.value.close(); });
              @select="select" @view="view = $event" />
 
     <div class="main">
-      <div class="view-tabs">
+      <div class="tabs">
         <button :class="{ on: view === 'meeting' }" @click="view = 'meeting'">协作会议室</button>
         <button :class="{ on: view === 'board' }" @click="view = 'board'">任务看板</button>
         <button :class="{ on: view === 'evidence' }" @click="view = 'evidence'">文件与证据</button>
+        <div class="line"></div>
+        <span style="font-size:10.5px;color:var(--faint)">{{ tasks.length }} 任务 · {{ messages.length }} 条记录</span>
       </div>
-      <div v-if="error" style="margin:8px 24px 0;color:var(--err);font-size:12px">{{ error }}</div>
+
+      <div v-if="error" class="banner">
+        <span>{{ error }}</span>
+        <button class="ghost sm" style="margin-left:auto" @click="error = ''">关闭</button>
+      </div>
+
       <Meeting v-if="view === 'meeting'" :messages="messages" :agents="agents"
-               :status="project.status" @say="say" />
+               :status="project.status" :running="running" @say="say" />
       <Board v-if="view === 'board'" :tasks="tasks" :agents="agents" />
       <Evidence v-if="view === 'evidence'" :pid="pid" />
     </div>
 
-    <RightPanel :project="project" :tasks="tasks" :approvals="approvals" :busy="busy"
+    <RightPanel :project="project" :tasks="tasks" :approvals="approvals" :agents="agents" :busy="busy"
                 @act="act" @decide="decide" />
   </div>
 
-  <div v-else class="login-box">
-    <h2>创建第一个项目</h2>
-    <p>系统会真实调度多个智能体：讨论 → 冻结决策 → 拆任务 → 写文件 → 跑测试 → 独立审查 → 返工或验收。</p>
-    <label>项目名称</label>
-    <input v-model="form.name" placeholder="例如：待办事项应用" />
-    <label>需求与目标</label>
-    <textarea v-model="form.brief" placeholder="支持新增、完成、删除，刷新后数据不丢失"></textarea>
-    <label>约束（可选）</label>
-    <input v-model="form.constraints" placeholder="单页、零依赖、不联网" />
-    <label>预算（美元）</label>
-    <input v-model.number="form.budget_usd" type="number" step="0.01" min="0.0001" />
-    <div style="margin-top:16px;display:flex;gap:8px;align-items:center">
-      <button class="primary" :disabled="busy" @click="createProject">创建并进入工作台</button>
-      <span v-if="error" style="color:var(--err);font-size:12px">{{ error }}</span>
+  <div v-else class="login-wrap">
+    <div class="login-box">
+      <div class="eyebrow">NEXUS · 多智能体研发平台</div>
+      <h2>创建第一个项目</h2>
+      <p>
+        你给需求和预算，团队先开会、互相质疑，然后拆任务、写文件、跑测试、独立审查，不通过就打回返工。
+        全部过程落库可追溯。
+      </p>
+      <label>项目名称</label>
+      <input v-model="form.name" placeholder="例如：待办事项应用" />
+      <label>需求与目标</label>
+      <textarea v-model="form.brief" placeholder="支持新增、完成、删除；刷新后数据不丢失"></textarea>
+      <label>约束（可选）</label>
+      <input v-model="form.constraints" placeholder="单页、零依赖、不联网" />
+      <label>预算（美元）</label>
+      <input v-model.number="form.budget_usd" type="number" step="0.01" min="0.0001" />
+      <div class="row">
+        <button class="primary" :disabled="busy" @click="createProject">创建并进入工作台</button>
+        <span v-if="error" class="err">{{ error }}</span>
+      </div>
     </div>
   </div>
 </template>
