@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from app import collab
 from app.db import (
-    Agent, CollabEvent, Message, ModelCall, Project, Provider, SessionLocal, SessionRow, init_db,
+    Agent, CollabEvent, Delivery, Message, ModelCall, Project, Provider, SessionLocal, SessionRow, init_db,
 )
 from app.main import app
 
@@ -129,6 +129,74 @@ def test_first_chat_message_moves_draft_to_running(client):
     assert r.json()["scheduled"] is True
     with SessionLocal() as db:
         assert db.get(Project, pid).status == "running"
+
+
+def test_chat_project_can_resume_after_pause(client):
+    """聊天项目暂停后点“恢复自主派生”不应被 P2 的 _can_run 拦住。"""
+    pid = _project()
+    with SessionLocal() as db:
+        p = db.get(Project, pid)
+        p.mode = "chat"
+        p.status = "paused"
+        db.commit()
+    r = client.post(f"/api/projects/{pid}/resume")
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "running"
+    assert r.json()["started"] is True
+    with SessionLocal() as db:
+        assert db.get(Project, pid).status == "running"
+
+
+def test_stopped_project_rejects_say_without_storing_message(client):
+    """急停后发言应直接 409，不能先落一条没有回应的用户消息。"""
+    pid = _project()
+    with SessionLocal() as db:
+        p = db.get(Project, pid)
+        p.status = "stopped"
+        p.emergency_stop = True
+        db.commit()
+    with SessionLocal() as db:
+        before = db.scalars(select(Message).where(Message.project_id == pid)).all()
+    r = client.post(f"/api/projects/{pid}/say", json={"content": "还能说话吗"})
+    assert r.status_code == 409
+    assert "停止" in r.text
+    with SessionLocal() as db:
+        after = db.scalars(select(Message).where(Message.project_id == pid)).all()
+    assert len(after) == len(before)
+
+
+def test_budget_exhausted_rejects_say_without_storing_message(client):
+    """预算耗尽同样先拒绝，不把用户消息写进历史。"""
+    pid = _project(budget=1.0)
+    with SessionLocal() as db:
+        p = db.get(Project, pid)
+        p.spent_usd = 1.0
+        p.mode = "chat"
+        db.commit()
+    with SessionLocal() as db:
+        before = len(db.scalars(select(Message).where(Message.project_id == pid)).all())
+    r = client.post(f"/api/projects/{pid}/say", json={"content": "预算用完了吗"})
+    assert r.status_code == 409
+    assert "预算" in r.text
+    with SessionLocal() as db:
+        p = db.get(Project, pid)
+        assert p.status == "blocked"
+        assert len(db.scalars(select(Message).where(Message.project_id == pid)).all()) == before
+
+
+def test_stop_expires_open_chat_deliveries(client):
+    """急停后不能留下永远“待处理”的聊天投递。"""
+    pid = _project()
+    with SessionLocal() as db:
+        lead = db.scalars(select(Agent).where(Agent.project_id == pid)).first()
+        dl = collab.create_deliveries(db, project_id=pid, channel_id="", msg_id="m_x",
+                                      recipients=[lead.id], reason="mention", priority=1)[0]
+        dl_id = dl.id
+    r = client.post(f"/api/projects/{pid}/stop")
+    assert r.status_code == 200
+    assert r.json()["expired_deliveries"] >= 1
+    with SessionLocal() as db:
+        assert db.get(Delivery, dl_id).state == "expired"
 
 
 def test_deliveries_endpoint_and_requeue(client):

@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from app import collab
-from app.db import Agent, CollabEvent, Project, Provider, SessionLocal, init_db
+from app.db import Agent, CollabEvent, Message, Project, Provider, SessionLocal, init_db
 
 
 @pytest.fixture()
@@ -34,6 +34,16 @@ def _team(db, status="running", auto=True, budget=1.0, spent=0.0):
         ids[k] = a.id
     db.commit()
     return p, ids
+
+
+def test_limit_note_is_deduplicated_in_same_channel(db):
+    p, _ = _team(db)
+    note = "讨论链已达深度上限（3 层）"
+    collab._system_note(db, p, "limit_reached", note, "s1", {"reason": "depth_limit"})
+    collab._system_note(db, p, "limit_reached", note, "s1", {"reason": "depth_limit"})
+    assert db.query(Message).filter(Message.project_id == p.id,
+                                    Message.channel_id == "s1",
+                                    Message.msg_type == "limit_reached").count() == 1
 
 
 def test_parse_single_and_multiple_mentions(db):

@@ -738,9 +738,21 @@ def pause_project(project_id: str, db: Session = Depends(get_db)):
 @router.post("/projects/{project_id}/resume")
 async def resume_project(project_id: str, db: Session = Depends(get_db)):
     p = _pid(project_id, db)
-    _can_run(p)
     if p.emergency_stop:
         raise HTTPException(409, "紧急停止未解除")
+    # 聊天项目没有任务流水线；resume 只需恢复“自主派生”的协作循环。
+    # 之前走 _can_run 会被 P2 的 chat 拦截规则挡住，暂停后点“恢复”必然 409。
+    if (p.mode or "") == "chat":
+        guard = collab.chat_guard(db, p)
+        if guard != "go":
+            raise HTTPException(409, f"当前不能恢复：{guard}")
+        p.status = "running"
+        db.commit()
+        add_audit(db, p.id, "user", "project.resume", "恢复聊天协作")
+        db.commit()
+        started = collab.wake(p.id)
+        return {"ok": True, "status": p.status, "started": started}
+    _can_run(p)
     p.status = "running"
     db.commit()
     add_audit(db, p.id, "user", "project.resume")
@@ -756,15 +768,28 @@ def stop_project(project_id: str, db: Session = Depends(get_db)):
     p.status = "stopped"
     db.commit()
     cancelled = engine.cancel_run(p.id)
+    chat_cancelled = collab.cancel(p.id)
+    # 聊天循环被取消后，未领取/已领取但不会再有结果的投递必须显式结束，
+    # 否则界面会永远挂着“待处理”，用户也会误以为恢复后还能自动补答。
+    open_deliveries = db.scalars(select(Delivery).where(
+        Delivery.project_id == p.id, Delivery.state.in_(("pending", "seen")))).all()
+    for d in open_deliveries:
+        d.state = "expired"
+        d.decline_reason = "stopped"
+        d.lease_owner = ""
+        d.handled_at = now()
     running_tasks = db.scalars(select(Task).where(Task.project_id == p.id, Task.status == "RUNNING")).all()
     for t in running_tasks:
         t.status = "CANCELLED"
     add_audit(db, p.id, "user", "project.emergency_stop",
-              f"取消运行={cancelled}；{len(running_tasks)} 个执行中任务置为 CANCELLED；"
+              f"取消运行={cancelled}；取消聊天循环={chat_cancelled}；"
+              f"{len(open_deliveries)} 条未完成投递置为 expired；"
+              f"{len(running_tasks)} 个执行中任务置为 CANCELLED；"
               f"仍在等待的模型请求无法从服务端强制中断，最多等待单次超时")
     db.commit()
     engine.bus.publish(p.id, {"type": "run:status", "status": "stopped"})
-    return {"ok": True, "cancelled": cancelled, "in_flight": [t.title for t in running_tasks]}
+    return {"ok": True, "cancelled": cancelled, "chat_cancelled": chat_cancelled,
+            "expired_deliveries": len(open_deliveries), "in_flight": [t.title for t in running_tasks]}
 
 
 @router.post("/projects/{project_id}/unlock")
@@ -804,6 +829,15 @@ async def say(project_id: str, body: SayIn, db: Session = Depends(get_db)):
             dls = collab.list_deliveries(db, p.id)
             return {"ok": True, "id": old.id, "dup": True, "addressees": old.addressee_ids or [],
                     "deliveries": [d for d in dls if d["msg_id"] == old.id], "guard": "go"}
+
+    # 急停/停止/预算耗尽是“拒绝”，不能先写用户消息再返回 guard。
+    # 否则界面刷新后会看到一条没有回应的发言，像是团队漏答。
+    guard = collab.chat_guard(db, p)
+    if guard != "go":
+        add_audit(db, p.id, "user", "chat.blocked", f"交流被拒绝：{guard}")
+        db.commit()
+        detail = {"stopped": "项目已停止，先解除急停再发言", "budget": "预算已耗尽，补充预算后再发言"}
+        raise HTTPException(409, detail.get(guard, f"当前不能发言：{guard}"))
 
     addressees, unknown = collab.parse_mentions(db, p.id, text)
     if unknown:
@@ -850,18 +884,14 @@ async def say(project_id: str, body: SayIn, db: Session = Depends(get_db)):
     engine.bus.publish(p.id, {"type": "agent:message", "agent": "你", "role": "项目负责人",
                               "msg_type": "decision", "content": text, "model": "", "cost": 0,
                               "tokens": 0, "id": m.id, "addressees": addressees})
-    guard = collab.chat_guard(db, p)
-    started = collab.wake(p.id) if guard == "go" else False
-    if guard != "go":
-        add_audit(db, p.id, "user", "chat.blocked", f"交流被拒绝：{guard}")
-        db.commit()
+    started = collab.wake(p.id)
     # 新建的聊天项目在第一条消息前是 draft；一旦真正开始对话，就不能再显示“待开始”。
     # 暂停/完成仍按原状态保留，只有 draft → running 这一步自动推进。
-    if guard == "go" and p.mode == "chat" and p.status == "draft":
+    if p.mode == "chat" and p.status == "draft":
         p.status = "running"
         db.commit()
     return {"ok": True, "id": m.id, "event_id": ev.id, "addressees": addressees,
-            "scheduled": started, "guard": guard, "channel_id": sid}
+            "scheduled": started, "guard": "go", "channel_id": sid}
 
 
 @router.get("/projects/{project_id}/deliveries")

@@ -81,13 +81,21 @@ async function refreshAll() {
   else if (!projects.value.length && !creating.value) startCreate();
 }
 
+function chatGuardOf(p) {
+  if (!p) return "go";
+  if (p.emergency_stop || p.status === "stopped") return "stopped";
+  if (p.status === "blocked") return "budget";
+  if ((p.spent_usd || 0) + (p.reserved_usd || 0) >= (p.budget_usd || 0)) return "budget";
+  return "go";
+}
+
 async function select(id) {
   pid.value = id;
   if (es.value) { es.value.close(); es.value = null; }
-  guard.value = "go";
   const d = await api.detail(id);
   detail.value = d;
   messages.value = (d.messages || []).slice();
+  guard.value = chatGuardOf(d.project);
   await refreshChatState();
   connect(id);
 }
@@ -157,9 +165,11 @@ function handle(e) {
     if (pid.value) api.detail(pid.value).then((d) => { detail.value = d; messages.value = mergeMessages(messages.value, d.messages); });
   } else if (e.type === "run:status") {
     detail.value.project.status = e.status;
+    guard.value = chatGuardOf(detail.value.project);
   } else if (e.type === "usage") {
     detail.value.project.spent_usd = e.spent;
     detail.value.project.reserved_usd = e.reserved;
+    guard.value = chatGuardOf(detail.value.project);
   } else if (e.type === "approval" || e.type === "blocked" || e.type === "error") {
     if (pid.value) api.detail(pid.value).then((d) => { detail.value = d; });
   } else if (e.type === "audit:denied") {
@@ -215,6 +225,7 @@ async function act(kind) {
     if (kind === "unlock") await api.unlock(pid.value);
     const d = await api.detail(pid.value);
     detail.value = d;
+    guard.value = chatGuardOf(d.project);
   } catch (e) {
     error.value = String(e.message || e);
   } finally {

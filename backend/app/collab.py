@@ -277,6 +277,14 @@ def list_deliveries(db: Session, project_id: str, state: str = "") -> list[dict[
 
 def _system_note(db: Session, project: Project, msg_type: str, content: str,
                  channel_id: str = "", meta: dict[str, Any] | None = None) -> Message:
+    # 同一条深度/配额限制在同一个频道只留一张卡，避免多个成员同时触顶时刷屏。
+    if msg_type == "limit_reached":
+        exists = db.query(Message).filter(
+            Message.project_id == project.id, Message.channel_id == channel_id,
+            Message.msg_type == msg_type, Message.content == content,
+        ).first()
+        if exists:
+            return exists
     m = Message(project_id=project.id, session_id=channel_id, channel_id=channel_id,
                 sender_agent_id="system", sender_name="系统", sender_type="system",
                 msg_type=msg_type, content=content, meta=meta or {})
@@ -645,3 +653,12 @@ def wake(project_id: str) -> bool:
     task = asyncio.create_task(drain(project_id))
     _loops[project_id] = task
     return True
+
+
+def cancel(project_id: str) -> bool:
+    """急停时取消聊天循环；内存任务丢失后，残留投递由调用方统一过期。"""
+    t = _loops.pop(project_id, None)
+    if t and not t.done():
+        t.cancel()
+        return True
+    return False

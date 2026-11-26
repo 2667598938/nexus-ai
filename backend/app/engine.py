@@ -28,7 +28,7 @@ from .agents import (
 )
 from .config import MAX_AUTO_CALLS, MAX_TOKENS_DEFAULT, WORKSPACE_DIR, decrypt_secret
 from .db import (
-    Agent, Approval, Artifact, Checkpoint, Decision, MemoryEntry, Message, Project, Provider,
+    Agent, Approval, Artifact, Checkpoint, Decision, Delivery, MemoryEntry, Message, Project, Provider,
     SessionLocal, SessionRow, Span, Task, TaskAttempt, ToolCall, UsageRecord, add_audit, new_id, now,
 )
 from .gateway import ChatResult, Mock, OpenAICompat, build_provider, compute_cost, estimate_tokens
@@ -1224,5 +1224,14 @@ def recover_on_boot() -> int:
             fixed += 1
         for p in db.scalars(select(Project).where(Project.status == "running")).all():
             p.status = "paused"
+        # 聊天投递在重启前可能处于 seen（已领取、正在调用）：内存任务已丢失，
+        # 不能永远挂着。有回复落库的补 answered，没有的标 expired(restart)。
+        for d in db.scalars(select(Delivery).where(Delivery.state == "seen")).all():
+            answered = any((m.meta or {}).get("delivery_id") == d.id for m in db.scalars(
+                select(Message).where(Message.project_id == d.project_id)).all())
+            d.state = "answered" if answered else "expired"
+            d.decline_reason = "" if answered else "restart"
+            d.lease_owner = ""
+            d.handled_at = now()
         db.commit()
     return fixed
