@@ -599,7 +599,19 @@ async def _write_file_chunked(db: Session, project: Project, task: Task, dev: Ag
             break
         if parts and not "".join(parts).endswith("\n"):
             parts.append("\n")
-        parts.append(chunk)
+        # 模型常常不老实从锚点接，而是往回退一段重写。直接拼接会产生重复定义，
+        # 并把本该写在接缝处的函数漏掉（真实跑里 check.js 的 createReport 就这么丢的）。
+        if parts:
+            merged, trimmed = codegen.stitch_overlap("".join(parts), chunk)
+            if trimmed:
+                add_audit(db, project.id, who(dev), "code.overlap_trimmed",
+                          f"{rel}｜第 {part} 块开头与已写内容重叠 {trimmed} 行，已裁剪后拼接")
+                db.commit()
+                bus.publish(project.id, {"type": "code:overlap", "path": rel,
+                                         "part": part, "lines": trimmed})
+            parts = [merged]
+        else:
+            parts.append(chunk)
         prev_chunk = chunk
         total_bytes = len("".join(parts).encode("utf-8", "ignore"))
         if total_bytes > tools.MAX_FILE_BYTES:
@@ -726,6 +738,48 @@ async def _dev_cycle(db: Session, project: Project, task: Task, agents: dict[str
         detail = "；".join(f"{b['path']}：{b['error']}" for b in still_broken)[:600]
         return "FAIL", f"语法门禁未通过（已自动修复一轮）：{detail}", cost
 
+    # 1d) 未定义引用门禁：语法过 ≠ 能跑。
+    # check.js 过了 node --check，但 createReport 只有调用没有定义（续写接缝丢的），
+    # 直到运行才 ReferenceError。这里静态查"调用了但没声明"的函数名，
+    # 命中就定点要一次补写。补不上不硬判失败（静态分析可能漏判跨文件），
+    # 而是把结论写进审计与测试证据，交给审查方定性。
+    ref_notes: list[str] = []
+    for rel in written:
+        if Path(rel).suffix.lower() not in (".js", ".mjs", ".cjs"):
+            continue
+        try:
+            src = tools.read_file(root, rel)
+        except tools.ToolError:
+            continue
+        missing = codegen.undefined_calls(src)
+        if not missing:
+            continue
+        names = "、".join(missing[:6])
+        fix_msgs = build_messages(
+            db, project, dev, task=task, purpose="execute", session_id=sid,
+            extra=(f"【静态检查：调用了未定义的函数】{rel}：{names}\n"
+                   f"【当前文件全文】\n{src[:14000]}"),
+            instruction=(f'这些函数被调用但文件里没有定义：{names}。'
+                         f'只输出 JSON：{{"path":"{rel}","content":"补全定义后的完整文件内容"}}。'
+                         "在调用点之前补上这些函数的完整实现，不要删改已有功能、不要缩短文件、"
+                         "不要改成把调用注释掉。"))
+        fres = await speak(db, project, dev, fix_msgs, session_id=sid, msg_type="task_result",
+                           task_id=task.id, json_mode=True, max_tokens=8000)
+        cost += fres.cost_usd
+        fixed = str((parse_json_loose(fres.text) or {}).get("content") or "")
+        left = missing
+        if fixed.strip():
+            write_one(rel, fixed)
+            ok2, _ = codegen.syntax_check(root, rel)
+            left = codegen.undefined_calls(tools.read_file(root, rel)) if ok2 else missing
+        add_audit(db, project.id, who(dev), "code.undefined_ref",
+                  f"{rel}｜未定义调用 {names}｜补写后={'已补全' if not left else '仍缺 ' + '、'.join(left[:6])}")
+        db.commit()
+        bus.publish(project.id, {"type": "code:undefined", "path": rel,
+                                 "missing": missing, "left": left})
+        if left:
+            ref_notes.append(f"{rel} 调用了未定义的函数 {'、'.join(left[:6])}（补写一轮后仍缺）")
+
     # 2) 测试：真实执行
     tester = agents.get("test")
     test_out = "未配置测试智能体"
@@ -792,6 +846,12 @@ async def _dev_cycle(db: Session, project: Project, task: Task, agents: dict[str
             bus.publish(project.id, {"type": "tool:result", "tool": "shell", "cmd": cmd,
                                      "exit_code": exit_code, "ok": r["ok"], "stdout": r["stdout"][-800:]})
             break
+
+    # 静态未定义引用补不上时，作为硬证据交给审查方，不让它悄悄溜过去
+    if ref_notes:
+        test_out = (test_out or "") + "\n【静态检查未通过】" + "；".join(ref_notes)
+        if exit_code is None:
+            exit_code = 1
 
     # 3) 独立审查：基于证据，且证据必须能回查到磁盘
     reviewer = agents.get("reviewer")

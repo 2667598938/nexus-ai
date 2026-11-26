@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -611,12 +612,25 @@ def selfcheck(project_id: str, db: Session = Depends(get_db)):
                          "stdout": "", "stderr": str(e), "duration_ms": 0, "contained": False})
     bad_syntax = [x for x in syntax if not x["ok"]]
     bad_runs = [x for x in runs if not x["ok"]]
+    # 静态未定义引用：语法过但调用了不存在的函数，运行必崩。零成本就能查出来。
+    refs = []
+    for x in paths:
+        if Path(x).suffix.lower() not in (".js", ".mjs", ".cjs"):
+            continue
+        try:
+            missing = codegen.undefined_calls(tools.read_file(root, x))
+        except tools.ToolError:
+            continue
+        if missing:
+            refs.append({"path": x, "missing": missing})
     add_audit(db, p.id, "user", "project.selfcheck",
-              f"文件 {len(paths)}｜语法失败 {len(bad_syntax)}｜脚本 {len(runs)} 失败 {len(bad_runs)}")
+              f"文件 {len(paths)}｜语法失败 {len(bad_syntax)}｜脚本 {len(runs)} 失败 {len(bad_runs)}"
+              f"｜未定义引用 {len(refs)}")
     db.commit()
-    return {"files": len(paths), "syntax": syntax, "runs": runs,
-            "ok": not bad_syntax and not bad_runs,
-            "syntax_failed": len(bad_syntax), "run_failed": len(bad_runs)}
+    return {"files": len(paths), "syntax": syntax, "runs": runs, "refs": refs,
+            "ok": not bad_syntax and not bad_runs and not refs,
+            "syntax_failed": len(bad_syntax), "run_failed": len(bad_runs),
+            "ref_failed": len(refs)}
 
 
 @router.get("/projects/{project_id}/costs")
@@ -744,7 +758,7 @@ def file_diff(project_id: str, path: str = Query(...), vfrom: int = Query(0), vt
 
 @router.get("/health")
 def health():
-    return {"ok": True, "name": "nexus", "version": "0.5.0"}
+    return {"ok": True, "name": "nexus", "version": "0.5.1"}
 
 
 @router.get("/meta")

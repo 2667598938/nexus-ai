@@ -311,3 +311,81 @@ def test_salvage_drops_partial_escape():
 def test_salvage_empty_input():
     assert codegen.salvage_truncated("") == ("", "", False)
     assert codegen.salvage_truncated('{"path":"a.js"}') == ("a.js", "", False)
+
+# ---------- 续写接缝：重叠裁剪 ----------
+
+def test_stitch_trims_rewritten_overlap():
+    """模型往回退一段重写时，必须裁掉重复而不是直接拼接。"""
+    existing = "a1\na2\na3\na4\na5\n"
+    incoming = "a3\na4\na5\na6\na7\n"
+    merged, cut = codegen.stitch_overlap(existing, incoming)
+    assert cut == 3
+    assert merged == "a1\na2\na3\na4\na5\na6\na7\n"
+
+
+def test_stitch_ignores_indent_drift():
+    merged, cut = codegen.stitch_overlap("  a()\n  b()\n", "a()\nb()\nc()\n")
+    assert cut == 2
+    assert merged.count("a()") == 1
+
+
+def test_stitch_single_brace_not_overlap():
+    """单行 } 到处都是，不能当成重叠把后续代码裁掉。"""
+    merged, cut = codegen.stitch_overlap("x\n}\n", "}\ny\n")
+    assert cut == 0
+    assert merged == "x\n}\n}\ny\n"
+
+
+def test_stitch_no_overlap_appends():
+    merged, cut = codegen.stitch_overlap("a\nb\n", "c\nd\n")
+    assert cut == 0
+    assert merged == "a\nb\nc\nd\n"
+
+
+def test_stitch_prevents_duplicate_definitions():
+    """回归真实缺陷：check.js 里 collectAll / readCounter 被定义两次。"""
+    existing = "function collectAll(){\n  return [];\n}\nfunction readCounter(){\n  return 0;\n}\n"
+    incoming = "function collectAll(){\n  return [];\n}\nfunction readCounter(){\n  return 0;\n}\nfunction createReport(){\n  return {};\n}\n"
+    merged, cut = codegen.stitch_overlap(existing, incoming)
+    assert cut == 6
+    assert merged.count("function collectAll") == 1
+    assert merged.count("function readCounter") == 1
+    assert merged.count("function createReport") == 1
+
+
+# ---------- 未定义引用门禁 ----------
+
+def test_undefined_call_detected():
+    src = "function main(){\n  var r = createReport();\n  return r;\n}\nmain();\n"
+    assert codegen.undefined_calls(src) == ["createReport"]
+
+
+def test_declared_function_not_flagged():
+    src = "function createReport(){ return {}; }\nvar r = createReport();\n"
+    assert codegen.undefined_calls(src) == []
+
+
+def test_comment_and_string_not_flagged():
+    """真实误报来源：注释里提到 innerHTML、字符串里带括号。"""
+    src = "// 这里不用 innerHTML(x) 的写法\nvar s = 'fakeCall(1)';\nvar t = \"other(2)\";\n"
+    assert codegen.undefined_calls(src) == []
+
+
+def test_member_call_not_flagged():
+    src = "var o = {};\no.someMethod();\ndocument.getElementById('x');\n"
+    assert codegen.undefined_calls(src) == []
+
+
+def test_params_and_arrow_not_flagged():
+    src = "function run(cb, n){ return cb(n); }\nvar f = (x) => helper(x);\nfunction helper(v){ return v; }\n"
+    assert codegen.undefined_calls(src) == []
+
+
+def test_builtins_not_flagged():
+    src = "setTimeout(function(){ console.log(JSON.stringify(parseInt('3'))); }, 10);\n"
+    assert codegen.undefined_calls(src) == []
+
+
+def test_var_declared_callable_not_flagged():
+    src = "var make = function(){ return 1; };\nlet go = () => 2;\nmake();\ngo();\n"
+    assert codegen.undefined_calls(src) == []

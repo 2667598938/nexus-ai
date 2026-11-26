@@ -40,6 +40,115 @@ def is_stalled(previous: str, incoming: str) -> bool:
     return bool(na) and na == nb
 
 
+def stitch_overlap(existing: str, incoming: str,
+                   max_lines: int = 600, min_lines: int = 2) -> tuple[str, int]:
+    """拼接续写块前先裁掉与已有内容重复的开头，返回 (合并结果, 裁掉的行数)。
+
+    真实跑打出来的根因：模型被要求"从这 20 行锚点继续"时，并不老实从断点接，
+    而是往回退一段重写。引擎直接 existing + incoming 拼接，于是 check.js 里
+    collectAll / readCounter 各被定义两次，中间该写的 createReport 反而没写。
+    这里按"已有内容的后缀 == 新块的前缀"找最长重叠，按行比对并忽略缩进差异，
+    命中就把新块重复的那几行裁掉再拼。至少 2 行才算重叠，避免 } 这类单行误判。
+    """
+    if not existing:
+        return incoming, 0
+    if not incoming.strip():
+        return existing, 0
+    a = existing.splitlines()
+    b = incoming.splitlines()
+    sa = [x.strip() for x in a]
+    sb = [x.strip() for x in b]
+    limit = min(len(a), len(b), max_lines)
+    best = 0
+    for k in range(limit, min_lines - 1, -1):
+        if sa[-k:] == sb[:k]:
+            best = k
+            break
+    if not best:
+        return existing + incoming, 0
+    if not existing.endswith("\n"):
+        existing += "\n"
+    rest = "\n".join(b[best:])
+    if rest and incoming.endswith("\n"):
+        rest += "\n"
+    return existing + rest, best
+
+
+# JS 里可以直接当函数调用的内建全局，不算未定义引用
+_JS_GLOBALS = {
+    "require", "module", "exports", "process", "Buffer", "globalThis", "__dirname",
+    "__filename", "console", "Math", "JSON", "Object", "Array", "String", "Number",
+    "Boolean", "Date", "RegExp", "Promise", "Map", "Set", "WeakMap", "WeakSet",
+    "Symbol", "BigInt", "Proxy", "Reflect", "Error", "TypeError", "RangeError",
+    "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError",
+    "ArrayBuffer", "SharedArrayBuffer", "DataView", "Int8Array", "Uint8Array",
+    "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+    "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "Atomics",
+    "Intl", "parseInt", "parseFloat", "isNaN", "isFinite", "NaN", "Infinity",
+    "encodeURI", "decodeURI", "encodeURIComponent", "decodeURIComponent",
+    "escape", "unescape", "eval", "Function", "setTimeout", "clearTimeout",
+    "setInterval", "clearInterval", "setImmediate", "clearImmediate",
+    "queueMicrotask", "structuredClone", "atob", "btoa", "fetch", "URL",
+    "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController",
+    "window", "document", "navigator", "location", "history", "localStorage",
+    "sessionStorage", "alert", "confirm", "prompt", "requestAnimationFrame",
+    "cancelAnimationFrame", "getComputedStyle", "matchMedia", "performance",
+    "Event", "CustomEvent", "EventTarget", "Node", "Element", "HTMLElement",
+    "DocumentFragment", "MutationObserver", "IntersectionObserver",
+    "ResizeObserver", "FormData", "FileReader", "File", "Blob", "XMLHttpRequest",
+    "WebSocket", "Worker", "Image", "Audio", "Option", "crypto",
+}
+_JS_KEYWORDS = {
+    "if", "for", "while", "switch", "catch", "function", "return", "typeof",
+    "new", "do", "else", "try", "finally", "throw", "delete", "void", "in",
+    "instanceof", "of", "await", "yield", "case", "with", "super", "this",
+    "break", "continue", "default", "var", "let", "const", "class", "extends",
+}
+_JS_STRIP = re.compile(
+    r"//[^\n]*|/\*[\s\S]*?\*/|'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\"|`(?:[^`\\]|\\.)*`",
+    re.M)
+_JS_CALL = re.compile(r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(")
+_JS_DECL = re.compile(
+    r"\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)"
+    r"|\bclass\s+([A-Za-z_$][\w$]*)"
+    r"|\b(?:var|let|const)\s+([A-Za-z_$][\w$]*)"
+    r"|[,;]\s*([A-Za-z_$][\w$]*)\s*="
+    r"|\bimport\s+([A-Za-z_$][\w$]*)")
+_JS_PARAMS = re.compile(r"\(([^()]*)\)\s*(?:=>|\{)|\bfunction\s*\*?\s*[A-Za-z_$\w]*\s*\(([^()]*)\)")
+_JS_IDENT = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+def undefined_calls(text: str) -> list[str]:
+    """找出被调用但从未声明的函数名（只查 JS）。
+
+    语法门禁挡不住这类缺陷：check.js 过了 node --check，运行到
+    var report = createReport() 才 ReferenceError，因为定义在续写接缝里丢了。
+    这里先剥掉注释与字符串（否则注释里出现的 innerHTML 之类会误报），
+    再取"调用名集合 - 声明名集合 - 内建全局"。成员调用 obj.f() 不查，
+    因为跨文件对象无法静态判定。宁可漏报也不误报。
+    """
+    code = _JS_STRIP.sub(" ", text)
+    declared: set[str] = set()
+    for m in _JS_DECL.finditer(code):
+        declared.add(next(g for g in m.groups() if g))
+    for m in _JS_PARAMS.finditer(code):
+        blob = m.group(1) or m.group(2) or ""
+        declared.update(_JS_IDENT.findall(blob))
+    # 解构与对象方法简写：{ a, b } = / { a() {} }
+    declared.update(re.findall(r"[{,]\s*([A-Za-z_$][\w$]*)\s*[,}=]", code))
+    declared.update(re.findall(r"([A-Za-z_$][\w$]*)\s*[:=]\s*(?:async\s*)?(?:function\b|\()", code))
+    declared.update(re.findall(r"\b([A-Za-z_$][\w$]*)\s*\([^()]*\)\s*\{", code))
+    missing: list[str] = []
+    seen: set[str] = set()
+    for m in _JS_CALL.finditer(code):
+        name = m.group(1)
+        if name in _JS_KEYWORDS or name in _JS_GLOBALS or name in declared or name in seen:
+            continue
+        seen.add(name)
+        missing.append(name)
+    return missing
+
+
 def _check_html(text: str) -> str:
     stack: list[str] = []
     for m in _TAG.finditer(text):

@@ -113,18 +113,22 @@ async function selfcheck() {
         <button class="sc-btn" :disabled="checking" @click="selfcheck">
           {{ checking ? "复核中…" : "复核产出（不花钱）" }}
         </button>
-        <span class="sc-hint">语法门禁 + 真跑工作区测试脚本，不调用模型</span>
+        <span class="sc-hint">语法门禁 + 未定义引用 + 真跑测试脚本，不调用模型</span>
         <template v-if="check">
           <span class="chip" :class="check.ok ? 'ok' : 'bad'">
             {{ check.ok ? "全部通过" : "发现问题" }}
           </span>
-          <span class="sc-hint">{{ check.files }} 文件 · 语法失败 {{ check.syntax_failed }} · 脚本失败 {{ check.run_failed }}</span>
+          <span class="sc-hint">{{ check.files }} 文件 · 语法失败 {{ check.syntax_failed }} · 未定义引用 {{ check.ref_failed || 0 }} · 脚本失败 {{ check.run_failed }}</span>
         </template>
       </div>
 
       <div v-if="check && !check.ok" class="sc-detail">
         <div v-for="s in check.syntax.filter(x => !x.ok)" :key="'s' + s.path" class="sc-item">
           <b>{{ s.path }}</b> 语法：{{ s.error }}
+        </div>
+        <div v-for="f in (check.refs || [])" :key="'f' + f.path" class="sc-item">
+          <b>{{ f.path }}</b> 调用了未定义的函数：{{ f.missing.join("、") }}
+          <pre class="sc-out">语法能过，运行到调用点会 ReferenceError。定义在分块续写接缝里丢了。</pre>
         </div>
         <div v-for="r in check.runs.filter(x => !x.ok)" :key="'r' + r.path" class="sc-item">
           <b>{{ r.cmd }}</b> 退出码 {{ r.exit_code }}

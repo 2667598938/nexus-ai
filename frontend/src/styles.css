@@ -729,3 +729,50 @@ pre.code {
   margin: 4px 0 0; font-family: var(--mono); font-size: 10.5px; color: #ffb4b4;
   white-space: pre-wrap; word-break: break-all; max-height: 190px; overflow: auto;
 }
+
+/* ---------------- 窄视口自适应 ----------------
+   1062px 宽时九个标签被 flex 压到每行一个字（协/作/会/议/室）。
+   根因：标签没有 nowrap，且 .line 与 meta 抢占空间。
+   对策：标签不折行不收缩 + 标签条横向滚动 + 按断点让出侧栏宽度。 */
+.tabs { overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { height: 0; }
+.tabs button { white-space: nowrap; flex: 0 0 auto; }
+.tabs .line { flex: 1 1 10px; min-width: 6px; }
+.tabs .tab-meta { flex: 0 0 auto; }
+
+@media (max-width: 1440px) {
+  .tabs .tab-meta { display: none; }
+}
+@media (max-width: 1280px) {
+  .workspace { grid-template-columns: 184px minmax(0, 1fr) 244px; }
+  .tabs button { padding: 5px 8px; font-size: 12px; }
+  .evidence { grid-template-columns: 190px minmax(0, 1fr); }
+  .diff-body { grid-template-columns: 180px minmax(0, 1fr); }
+  .right { padding: 10px 9px; }
+}
+@media (max-width: 1080px) {
+  .workspace { grid-template-columns: 168px minmax(0, 1fr); }
+  .right { display: none; }
+  .board-grid { grid-template-columns: repeat(2, minmax(180px, 1fr)); }
+  .team-head, .team-row { grid-template-columns: 128px 1fr 1fr 96px; gap: 7px; }
+}
+@media (max-width: 860px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { display: none; }
+  .board-grid { grid-template-columns: minmax(0, 1fr); }
+  .evidence, .diff-body { grid-template-columns: minmax(0, 1fr); }
+  .filelist, .diff-side { display: none; }
+}
+
+/* 长命令卡默认只露 4 行，避免一行 node -e 铺满整屏 */
+.pay-body.cmd.cmdclamp {
+  max-height: 74px; overflow: hidden; cursor: pointer;
+  -webkit-mask-image: linear-gradient(180deg, #000 55%, transparent);
+  mask-image: linear-gradient(180deg, #000 55%, transparent);
+}
+.more.cmdmore { padding: 0 11px 8px; margin-top: 0; }
+/* 窄侧栏优先保证职责名可读，模型名让位 */
+@media (max-width: 1280px) { .member .md { display: none; } }
+
+/* 代码/JSON 长行按 5 行折叠，避免一堵字墙 */
+.msg .content.clamp.tight { -webkit-line-clamp: 5; }

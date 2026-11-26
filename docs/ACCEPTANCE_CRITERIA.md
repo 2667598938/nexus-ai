@@ -53,7 +53,7 @@ D5 是防幻觉的自觉代价：宁可漏掉"审查员说不清证据"的缺陷
 ## 自动化测试
 
 ```
-backend/tests/  38 passed
+backend/tests/  50 passed
   test_security.py   8   路径穿越/绝对路径/.git/危险命令/白名单/引号切段/git 只读
   test_recovery.py   1   RUNNING→READY, COMPLETED 不重跑
   test_engine.py    29   BM25/摘要/DAG/续写/语法门禁/证据核验/预算原子性/并行波次/

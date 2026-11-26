@@ -91,7 +91,25 @@ function shape(m) {
   return { kind: "text", pretty: JSON.stringify(j, null, 2) };
 }
 function isLong(m) {
-  return !tryJson(m.content) && (m.content || "").length > 760;
+  const raw = m.content || "";
+  if (raw.length <= 760) return false;
+  // 结构化卡片（文件清单/审查结论/命令/续写块）有自己的紧凑渲染，不走通用折叠。
+  // 但解析成功却认不出类型的 JSON 会被 pretty 打印成一堵字墙，必须一起折叠。
+  const j = tryJson(raw);
+  if (j && (j.path || j.files || j.tasks || j.verdict || j.command || j.summary)) return false;
+  return true;
+}
+// 真实跑里测试方给出的一行 node -e 命令长达 1600 字符，铺满整屏。
+// 命令卡默认只露 4 行，点开才看全。
+function isLongCmd(m) {
+  const j = tryJson(m.content);
+  return !!(j && j.command && String(j.command).length > 220);
+}
+// 代码/JSON 长行：一行 1600 字符 wrap 成十几行，12 行折叠仍是一堵字墙。
+// 这类内容按 5 行折叠，正文散文不受影响。
+function isCodeWall(m) {
+  const raw = m.content || "";
+  return raw.split("\n").some((l) => l.length > 400);
 }
 function toggle(id) {
   const s = new Set(expanded.value);
@@ -296,7 +314,11 @@ function mention(a) {
                     expect exit {{ b.j.expect_exit }}
                   </span>
                 </div>
-                <div class="pay-body cmd">{{ b.j.command }}</div>
+                <div class="pay-body cmd" :class="{ cmdclamp: isLongCmd(b.m) && !expanded.has(b.id) }"
+                     @click="isLongCmd(b.m) && toggle(b.id)">{{ b.j.command }}</div>
+                <div v-if="isLongCmd(b.m)" class="more cmdmore" @click="toggle(b.id)">
+                  {{ expanded.has(b.id) ? "收起命令" : "展开完整命令（" + b.j.command.length + " 字符）" }}
+                </div>
               </div>
             </template>
 
@@ -338,8 +360,10 @@ function mention(a) {
             </template>
 
             <template v-else>
-              <div v-if="b.j && b.j.pretty" class="content mono">{{ b.j.pretty }}</div>
-              <div v-else class="content md" :class="{ clamp: isLong(b.m) && !expanded.has(b.id) }"
+              <div v-if="b.j && b.j.pretty" class="content mono"
+                   :class="{ clamp: isLong(b.m) && !expanded.has(b.id) }"
+                   @click="isLong(b.m) && toggle(b.id)">{{ b.j.pretty }}</div>
+              <div v-else class="content md" :class="{ clamp: isLong(b.m) && !expanded.has(b.id), tight: isCodeWall(b.m) }"
                    @click="isLong(b.m) && toggle(b.id)" v-html="fmt(b.m.content)"></div>
               <div v-if="isLong(b.m)" class="more" @click="toggle(b.id)">
                 {{ expanded.has(b.id) ? "收起" : "展开全文" }}
