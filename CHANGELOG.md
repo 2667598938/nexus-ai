@@ -317,3 +317,28 @@
 
 ### 测试
 - 单测 **80 passed**（新增 10 项交付中心用例，含人名禁用、独立性两级、防穿越、sha256 现算）。
+
+## 0.6.0b2 —— R1：@ 真实路由（核心缺陷已修，真实模型验收）
+
+### 调度单位由「任务」改为「事件」
+- 新增 `collab_events` 表与 `backend/app/collab.py`：13 类事件枚举、`emit` 递增 seq、`parse_mentions`、`pick_responders`、`chat_guard`、`drain`/`wake`。
+- `/say` 改为真路由：解析 @ → 写 `user_message` 事件 → 唤醒协作循环 → 返回 `addressees`/`event_id`/`scheduled`/`guard`。@ 未匹配到成员时 **400 报错并列出当前成员**，不静默降级。
+- 新增 `GET /projects/{id}/events` 供验收取证。
+- **交流守卫与任务守卫分离**：`completed`/`paused` 仍允许交流（场景 H/F 的前提），只有急停、显式停止、预算耗尽才拒绝。
+- 无 @ 时只请主持一人，单条消息最多 3 人发言，**不强制全员发言**。
+
+### 真实模型验收（场景 B，非 mock）
+- `scripts/accept_B.py` → `benchmarks/accept_B.json`。实测：`addressees` 正确返回两名成员；两人均真实作答；真实调用 2 次、$0.000487（智谱 glm-4.5-air + DeepSeek deepseek-flash）。
+- **R1 核心判据 PASS**；`B5_invite_routed` 如实记 **False**（成员间路由属 R2），因此场景 B 完整判定仍为 FAIL，不冒充通过。
+
+### 真跑打出并修掉的缺陷
+- `/say` 原为同步端点 → FastAPI 线程池内无事件循环 → `asyncio.create_task` 抛 `no running event loop`，接口 **500**。改 `async def`。
+- 模型把回答包成 ```json 代码块（glm-4.5-air 实测），违反「默认界面不得呈现复杂 JSON」。新增 `_plain_reply` 规范化为可读发言，**原文留 `chat.json_normalized` 审计**，不丢证据。
+- 验收脚本自身两处判据缺陷：`/usage` 返回字典被当列表解析（假阴性）；关键词匹配把用户自己的消息算进去（假阳性）。均已修正。
+
+### 已知未修（如实记录）
+- 为**不存在的角色 key** 指定模型绑定时，接口静默忽略、不报错。
+- 成员间 @ 尚未路由（R2）；任务尚未由讨论派生（R3）；需求变更重规划未做（R4）。
+
+### 测试
+- 单测 **96 passed**（新增 16 项：@ 解析/未匹配报错/去重、应答人选择、完成后与暂停后仍可交流、预算与急停拒绝、JSON 规范化）。

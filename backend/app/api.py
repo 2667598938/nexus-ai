@@ -13,11 +13,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import codegen, dag, delivery, engine, registry, team, tools
+from . import codegen, collab, dag, delivery, engine, registry, team, tools
 from .agents import TEAM_TEMPLATE, ensure_team, vendor_of, who
 from .config import APP_VERSION, MAX_TOKENS_DEFAULT, WORKSPACE_DIR, decrypt_secret, encrypt_secret, mask_secret
 from .db import (
-    Agent, Approval, Artifact, AuditLog, Checkpoint, Decision, MemoryEntry, Message, Project,
+    Agent, Approval, Artifact, AuditLog, Checkpoint, CollabEvent, Decision, MemoryEntry, Message, Project,
     Provider, SessionLocal, SessionRow, Span, Task, TaskAttempt, ToolCall, UsageRecord,
     add_audit, get_db, new_id, now,
 )
@@ -630,11 +630,21 @@ def unlock_project(project_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/projects/{project_id}/say")
-def say(project_id: str, body: SayIn, db: Session = Depends(get_db)):
+async def say(project_id: str, body: SayIn, db: Session = Depends(get_db)):
+    """真路由：解析 @ → 写 user_message 事件 → 唤醒协作循环让被点名成员真实作答。
+
+    旧实现只存消息 + 写记忆 + 广播，@ 完全不生效（实证：新增消息发送者只有用户本人）。
+    必须是 async：同步端点会被 FastAPI 丢进线程池，那里没有事件循环，
+    asyncio.create_task 会抛 no running event loop（真跑打到过 500）。
+    """
     p = _pid(project_id, db)
     text = body.content.strip()
     if not text:
         raise HTTPException(400, "内容为空")
+    addressees, unknown = collab.parse_mentions(db, p.id, text)
+    if unknown:
+        names = [a.role or a.name for a in db.scalars(select(Agent).where(Agent.project_id == p.id)).all()]
+        raise HTTPException(400, f"团队里没有「{'、'.join(unknown)}」。当前成员：{'、'.join(names)}")
     sess = db.scalars(select(SessionRow).where(SessionRow.project_id == p.id)
                       .order_by(SessionRow.created_at.desc())).first()
     sid = sess.id if sess else ""
@@ -643,9 +653,17 @@ def say(project_id: str, body: SayIn, db: Session = Depends(get_db)):
     db.add(m)
     db.add(MemoryEntry(project_id=p.id, scope="team", content=f"项目负责人补充约束：{text}", source="user", pinned=True))
     db.commit()
+    ev = collab.emit(db, p.id, "user_message", actor="user", addressees=addressees,
+                     payload={"text": text, "message_id": m.id})
     engine.bus.publish(p.id, {"type": "agent:message", "agent": "你", "role": "项目负责人",
                               "msg_type": "decision", "content": text, "model": "", "cost": 0, "tokens": 0})
-    return {"ok": True, "id": m.id}
+    guard = collab.chat_guard(db, p)
+    started = collab.wake(p.id) if guard == "go" else False
+    if guard != "go":
+        add_audit(db, p.id, "user", "chat.blocked", f"交流被拒绝：{guard}")
+        db.commit()
+    return {"ok": True, "id": m.id, "event_id": ev.id, "addressees": addressees,
+            "scheduled": started, "guard": guard}
 
 
 @router.get("/projects/{project_id}/stream")
@@ -688,6 +706,19 @@ def artifacts(project_id: str, path: str = Query(""), db: Session = Depends(get_
     return [{"id": a.id, "path": a.path, "version": a.version, "size": a.size,
              "sha256": a.sha256[:12], "created_at": a.created_at.isoformat()} for a in rows]
 
+
+
+
+@router.get("/projects/{project_id}/events")
+def list_events(project_id: str, status: str = "", db: Session = Depends(get_db)):
+    """协作事件流水，验收取证用。"""
+    q = select(CollabEvent).where(CollabEvent.project_id == project_id)
+    if status:
+        q = q.where(CollabEvent.status == status)
+    rows = db.scalars(q.order_by(CollabEvent.seq.desc()).limit(120)).all()
+    return [{"id": e.id, "seq": e.seq, "kind": e.kind, "actor": e.actor,
+             "addressees": e.addressees, "status": e.status, "note": e.note,
+             "payload": e.payload, "created_at": e.created_at.isoformat()} for e in rows]
 
 # ---------- 交付中心（v0.6：补回 v0.5 被砍掉的导出） ----------
 @router.get("/projects/{project_id}/delivery")

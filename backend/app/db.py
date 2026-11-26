@@ -226,6 +226,28 @@ class Decision(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
+class CollabEvent(Base):
+    """协作事件：v0.6 起**唯一的调度入口**。
+
+    此前调度单位是任务，用户发言只写记忆、不进调度，@ 因此无法真路由。
+    改为事件后，用户发言、AI 提问、工具结果、成果提交都写事件，由协作循环消费。
+    """
+    __tablename__ = "collab_events"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("ev_"))
+    project_id: Mapped[str] = mapped_column(String(32), index=True)
+    seq: Mapped[int] = mapped_column(Integer, default=0)
+    kind: Mapped[str] = mapped_column(String(32))
+    actor: Mapped[str] = mapped_column(String(60), default="user")
+    addressees: Mapped[list[str]] = mapped_column(JSON, default=list)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(16), default="pending")  # pending/handled/dropped
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+    __table_args__ = (Index("ix_collab_pending", "project_id", "status", "seq"),)
+
+
 class UsageRecord(Base):
     __tablename__ = "usage_records"
 
