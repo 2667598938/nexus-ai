@@ -67,11 +67,12 @@ function shape(m) {
   if (j.command) return { kind: "cmd", j };
   if (j.verdict) return { kind: "review", j };
   if (Array.isArray(j.tasks)) return { kind: "plan", j };
+  if (j.summary && Array.isArray(j.files)) return { kind: "files", j };
   if (j.summary) return { kind: "files", j };
   return { kind: "text", pretty: JSON.stringify(j, null, 2) };
 }
 function isLong(m) {
-  return !tryJson(m.content) && (m.content || "").length > 480;
+  return !tryJson(m.content) && (m.content || "").length > 760;
 }
 function toggle(id) {
   const s = new Set(expanded.value);
@@ -81,6 +82,33 @@ function toggle(id) {
 function sizeLabel(c) {
   return (c || "").length + " 字符";
 }
+
+// 同一成员连续交付单文件时，逐条渲染会刷出七八张一样的卡片。
+// 相邻、同发送者、都是 files 型 → 并成一张，文件累加。
+const blocks = computed(() => {
+  const out = [];
+  for (const m of props.messages) {
+    const s = shape(m);
+    const files = s.kind === "files" ? (s.j.files || []) : [];
+    const prev = out[out.length - 1];
+    if (s.kind === "files" && prev && prev.kind === "files" && prev.agent === m.sender_agent_id) {
+      prev.files.push(...files);
+      prev.merged += 1;
+      prev.tokens += m.tokens || 0;
+      prev.cost += m.cost_usd || 0;
+      if (!prev.summary) prev.summary = s.j.summary || "";
+      continue;
+    }
+    out.push({
+      id: m.id, m, kind: s.kind, j: s.j, files,
+      summary: s.kind === "files" ? (s.j.summary || "") : "",
+      agent: m.sender_agent_id, merged: 1,
+      tokens: m.tokens || 0, cost: m.cost_usd || 0,
+    });
+  }
+  return out;
+});
+
 const canSend = computed(() => text.value.trim().length > 0);
 function send() {
   if (!canSend.value) return;
@@ -95,105 +123,124 @@ function mention(a) {
 <template>
   <div class="meeting">
     <div class="meeting-inner">
-      <div v-if="!messages.length" class="empty" style="padding:64px 0 40px">
+      <div v-if="!blocks.length" class="empty" style="padding:64px 0 40px">
         <div style="font-size:12px;color:var(--muted)">还没有讨论记录</div>
         <div style="margin-top:6px">点右上角「启动」后，团队先开会，再动手</div>
       </div>
 
-      <div v-for="m in messages" :key="m.id" class="msg"
-           :class="{ user: isUser(m), expandable: isLong(m) }">
-        <div class="avatar ava"
-             :style="{ background: colorOf(m), width: '24px', height: '24px', borderRadius: '6px', fontSize: '10.5px' }">
-          {{ (m.sender_name || "?").slice(-1) }}
-        </div>
-        <div class="body">
-          <div class="head">
-            <span class="who">{{ m.sender_name }}</span>
-            <span v-if="agentOf(m)" class="role">{{ agentOf(m).role }}</span>
-            <span class="type" :class="{ task_result: m.msg_type === 'task_result' }">
-              {{ isUser(m) ? "项目负责人" : (TYPE_LABEL[m.msg_type] || m.msg_type) }}
-            </span>
-            <span class="time">{{ hhmm(m) }}</span>
+      <div v-for="b in blocks" :key="b.id" class="msg"
+           :class="[isUser(b.m) ? 'user' : b.kind]"
+           :style="isUser(b.m) ? {} : { '--agent': colorOf(b.m) }">
+
+        <!-- 项目负责人：右对齐气泡 -->
+        <div v-if="isUser(b.m)" class="ububble">
+          <div class="uhead">
+            <span>你</span>
+            <span class="utag">项目负责人</span>
+            <span class="time">{{ hhmm(b.m) }}</span>
           </div>
+          <div class="content md" v-html="fmt(b.m.content)"></div>
+        </div>
 
-          <template v-if="shape(m).kind === 'files'">
-            <div class="pay">
-              <div class="pay-head">
-                <span class="badge ok">交付</span>
-                <span style="color:#c2cad9">{{ shape(m).j.summary || "产出文件" }}</span>
-                <span style="margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--faint)">
-                  {{ (shape(m).j.files || []).length }} 个文件
-                </span>
-              </div>
-              <div v-for="f in (shape(m).j.files || [])" :key="f.path" class="pay-row">
-                <span style="color:var(--ok)">＋</span>
-                <span class="fn">{{ f.path }}</span>
-                <span class="sz">{{ sizeLabel(f.content) }}</span>
-              </div>
-              <div v-if="!(shape(m).j.files || []).length" class="pay-body">本次没有文件产出</div>
+        <!-- AI 成员：带身份色条的消息卡 -->
+        <template v-else>
+          <div class="ava" :style="{ background: colorOf(b.m) }">
+            {{ (b.m.sender_name || "?").slice(-1) }}
+          </div>
+          <div class="body">
+            <div class="head">
+              <span class="who">{{ b.m.sender_name }}</span>
+              <span v-if="agentOf(b.m)" class="role">{{ agentOf(b.m).role }}</span>
+              <span class="type" :class="'type-' + (b.m.msg_type || 'status_update')">
+                {{ TYPE_LABEL[b.m.msg_type] || b.m.msg_type }}
+              </span>
+              <span class="spacer"></span>
+              <span v-if="b.tokens || b.cost" class="meta-inline">{{ b.tokens }} tok · ${{ b.cost.toFixed(4) }}</span>
+              <span class="time">{{ hhmm(b.m) }}</span>
             </div>
-          </template>
 
-          <template v-else-if="shape(m).kind === 'cmd'">
-            <div class="pay">
-              <div class="pay-head">
-                <span class="badge">测试命令</span>
-                <span style="font-family:var(--mono);font-size:10.5px;color:var(--faint)">
-                  expect exit {{ shape(m).j.expect_exit }}
-                </span>
+            <template v-if="b.kind === 'files'">
+              <div class="pay">
+                <div class="pay-head">
+                  <span class="badge ok">交付</span>
+                  <span style="color:#c2cad9">{{ b.summary || "产出文件" }}</span>
+                  <span class="spacer" style="flex:1"></span>
+                  <span v-if="b.merged > 1" style="font-size:10px;color:var(--faint)">合并 {{ b.merged }} 条记录</span>
+                  <span style="font-family:var(--mono);font-size:10px;color:var(--faint)">{{ b.files.length }} 个文件</span>
+                </div>
+                <div v-for="f in b.files" :key="f.path" class="pay-row">
+                  <span style="color:var(--ok)">＋</span>
+                  <span class="fn">{{ f.path }}</span>
+                  <span v-if="f.purpose" class="purpose">{{ f.purpose }}</span>
+                  <span class="sz" v-if="f.content">{{ sizeLabel(f.content) }}</span>
+                </div>
+                <div v-if="!b.files.length" class="pay-body">本次没有文件产出</div>
               </div>
-              <div class="pay-body cmd">{{ shape(m).j.command }}</div>
-            </div>
-          </template>
+            </template>
 
-          <template v-else-if="shape(m).kind === 'review'">
-            <div class="pay">
-              <div class="pay-head">
-                <span class="badge" :class="shape(m).j.verdict === 'PASS' ? 'ok' : 'bad'">
-                  {{ shape(m).j.verdict }}
-                </span>
-                <span style="color:#c2cad9">{{ shape(m).j.note || "审查结论" }}</span>
+            <template v-else-if="b.kind === 'cmd'">
+              <div class="pay">
+                <div class="pay-head">
+                  <span class="badge">测试命令</span>
+                  <span style="font-family:var(--mono);font-size:10.5px;color:var(--faint)">
+                    expect exit {{ b.j.expect_exit }}
+                  </span>
+                </div>
+                <div class="pay-body cmd">{{ b.j.command }}</div>
               </div>
-              <div v-for="(i, n) in (shape(m).j.issues || [])" :key="n" class="issue">
-                <span class="sev">{{ i.severity }}</span>
-                <div>
-                  <div class="txt">{{ i.problem }}</div>
-                  <div class="ev" v-if="i.evidence">证据：{{ i.evidence }}</div>
-                  <div class="ev" v-if="i.fix">建议：{{ i.fix }}</div>
+            </template>
+
+            <template v-else-if="b.kind === 'review'">
+              <div class="pay" :class="b.j.verdict === 'PASS' ? 'pay-pass' : 'pay-fail'">
+                <div class="pay-head">
+                  <span class="badge" :class="b.j.verdict === 'PASS' ? 'ok' : 'bad'">
+                    {{ b.j.verdict }}
+                  </span>
+                  <span style="color:#c2cad9">{{ b.j.note || "审查结论" }}</span>
+                  <span class="spacer" style="flex:1"></span>
+                  <span v-if="(b.j.issues || []).length" style="font-size:10px;color:var(--faint)">
+                    {{ b.j.issues.length }} 个问题
+                  </span>
+                </div>
+                <div v-for="(i, n) in (b.j.issues || [])" :key="n" class="issue">
+                  <span class="sev">{{ i.severity }}</span>
+                  <div>
+                    <div class="txt">{{ i.problem }}</div>
+                    <div class="ev" v-if="i.evidence">证据：{{ i.evidence }}</div>
+                    <div class="ev" v-if="i.fix">建议：{{ i.fix }}</div>
+                  </div>
                 </div>
               </div>
-            </div>
-          </template>
+            </template>
 
-          <template v-else-if="shape(m).kind === 'plan'">
-            <div class="pay">
-              <div class="pay-head">
-                <span class="badge">任务拆解</span>
-                <span style="color:#c2cad9">{{ shape(m).j.tasks.length }} 个任务</span>
+            <template v-else-if="b.kind === 'plan'">
+              <div class="pay">
+                <div class="pay-head">
+                  <span class="badge">任务拆解</span>
+                  <span style="color:#c2cad9">{{ b.j.tasks.length }} 个任务</span>
+                </div>
+                <div v-for="(t, n) in b.j.tasks" :key="n" class="pay-row">
+                  <span style="color:var(--faint);width:14px">{{ n + 1 }}</span>
+                  <span class="fn" style="font-family:inherit">{{ t.title }}</span>
+                  <span class="sz">{{ t.assignee }}</span>
+                </div>
               </div>
-              <div v-for="(t, n) in shape(m).j.tasks" :key="n" class="pay-row">
-                <span style="color:var(--faint);width:14px">{{ n + 1 }}</span>
-                <span class="fn" style="font-family:inherit">{{ t.title }}</span>
-                <span class="sz">{{ t.assignee }}</span>
+            </template>
+
+            <template v-else>
+              <div v-if="b.j && b.j.pretty" class="content mono">{{ b.j.pretty }}</div>
+              <div v-else class="content md" :class="{ clamp: isLong(b.m) && !expanded.has(b.id) }"
+                   @click="isLong(b.m) && toggle(b.id)" v-html="fmt(b.m.content)"></div>
+              <div v-if="isLong(b.m)" class="more" @click="toggle(b.id)">
+                {{ expanded.has(b.id) ? "收起" : "展开全文" }}
               </div>
-            </div>
-          </template>
-
-          <template v-else>
-            <div v-if="shape(m).pretty" class="content" style="font-family:var(--mono);font-size:11.5px;color:var(--muted)">{{ shape(m).pretty }}</div>
-            <div v-else class="content md" :class="{ clamp: isLong(m) && !expanded.has(m.id) }"
-                 @click="isLong(m) && toggle(m.id)" v-html="fmt(m.content)"></div>
-            <div v-if="isLong(m)" class="meta" style="cursor:pointer" @click="toggle(m.id)">
-              {{ expanded.has(m.id) ? "收起" : "展开全文" }}
-            </div>
-          </template>
-
-          <div v-if="m.tokens || m.cost_usd" class="meta">{{ m.tokens || 0 }} tok · ${{ (m.cost_usd || 0).toFixed(4) }}</div>
-        </div>
+            </template>
+          </div>
+        </template>
       </div>
 
-      <div v-if="running" class="msg" style="opacity:.7">
-        <div class="avatar ava" style="background:#2a3242;width:24px;height:24px;border-radius:6px;color:#8b95a8">··</div>
+      <div v-if="running" class="msg heartbeat">
+        <div class="ava" style="background:#232b39;color:#8b95a8">··</div>
         <div class="body">
           <div class="head"><span class="who" style="color:var(--muted)">团队正在工作</span></div>
           <div class="content" style="color:var(--faint)">调度中，结果会自动写入记录</div>
