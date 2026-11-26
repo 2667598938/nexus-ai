@@ -27,6 +27,18 @@ export const api = {
   file: (id, path) => req(`/projects/${id}/file?path=${encodeURIComponent(path)}`),
   toolcalls: (id) => req(`/projects/${id}/toolcalls`),
   selfcheck: (id) => req(`/projects/${id}/selfcheck`, { method: "POST" }),
+  // v0.6 能力注册中心与动态团队
+  caps: () => req("/registry/capabilities"),
+  roles: (kind = "") => req("/registry/roles" + (kind ? `?kind=${kind}` : "")),
+  teamPreview: (id, kind = "") =>
+    req(`/projects/${id}/team/preview${kind ? "?kind=" + kind : ""}`, { method: "POST" }),
+  addAgent: (id, b) => req(`/projects/${id}/agents`, { method: "POST", body: JSON.stringify(b) }),
+  removeAgent: (id, aid) => req(`/projects/${id}/agents/${aid}`, { method: "DELETE" }),
+  // v0.6 交付中心
+  delivery: (id) => req(`/projects/${id}/delivery`),
+  deliveryDoc: (id) => req(`/projects/${id}/delivery/preview`),
+  exportZip: (id) => req(`/projects/${id}/export`, { method: "POST" }),
+  exports: (id) => req(`/projects/${id}/exports`),
   audit: (id) => req(`/projects/${id}/audit`),
   usage: (id) => req(`/projects/${id}/usage`),
   approvals: () => req("/approvals"),

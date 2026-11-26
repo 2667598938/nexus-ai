@@ -52,6 +52,8 @@ class Project(Base):
     auto_mode: Mapped[bool] = mapped_column(Boolean, default=True)
     emergency_stop: Mapped[bool] = mapped_column(Boolean, default=False)
     memory_digest: Mapped[str] = mapped_column(Text, default="")
+    # v0.6：项目领域，决定团队组建与必需能力；此前只用于组建、未落库，交付清单无法报告领域
+    kind: Mapped[str] = mapped_column(String(24), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 

@@ -5,6 +5,7 @@ import { agentFor, agentRole, STATUS_TEXT } from "../theme";
 const props = defineProps({
   tasks: { type: Array, default: () => [] },
   agents: { type: Array, default: () => [] },
+  focus: { type: String, default: "" },
 });
 const emit = defineEmits(["retry"]);
 
@@ -40,7 +41,7 @@ function stClass(s) {
           <span class="n">{{ c.items.length }}</span>
         </div>
         <div v-if="!c.items.length" class="empty-col">暂无任务</div>
-        <div v-for="t in c.items" :key="t.id" class="card" :class="'st-' + t.status">
+        <div v-for="t in c.items" :key="t.id" class="card" :class="['st-' + t.status, { focused: focus === t.id }]">
           <h4>{{ t.title }}</h4>
           <div class="tags">
             <span class="tag" :class="stClass(t.status)">{{ STATUS_TEXT[t.status] || t.status }}</span>

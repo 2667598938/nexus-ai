@@ -8,12 +8,12 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import codegen, dag, engine, registry, team, tools
+from . import codegen, dag, delivery, engine, registry, team, tools
 from .agents import TEAM_TEMPLATE, ensure_team, vendor_of, who
 from .config import APP_VERSION, MAX_TOKENS_DEFAULT, WORKSPACE_DIR, decrypt_secret, encrypt_secret, mask_secret
 from .db import (
@@ -92,6 +92,29 @@ def _specs_for(body: "ProjectIn", db: Session) -> list[dict[str, Any]] | None:
     if not plan["valid"]:
         raise HTTPException(400, "团队组建未通过硬约束：" + "；".join(plan["errors"]))
     return plan["templates"]
+
+
+def _slot_for(models: list[str], agent: Any, index: int) -> str:
+    """给成员挑模型槽位。能力按**声明顺序**优先，且优先精确槽位名。
+
+    registry.caps_of 返回 set（无序），直接 any() 子串匹配会让多能力成员
+    抢到其他能力的槽位——方法论专家（plan+review）曾拿到 mock-reviewer。
+    """
+    exact = [m for m in models if m.lower() == agent.key or m.lower().endswith("-" + agent.key)]
+    if exact:
+        return exact[0]
+    declared = getattr(agent, "capabilities", None)
+    caps = [c for c in declared if c in registry.CAPABILITIES] if isinstance(declared, list) and declared \
+        else sorted(registry.caps_of(agent))
+    for c in caps:
+        named = [m for m in models if m.lower() == c or m.lower().endswith("-" + c)]
+        if named:
+            return named[0]
+    for c in caps:
+        loose = [m for m in models if c in m.lower()]
+        if loose:
+            return loose[0]
+    return models[index % len(models)]
 
 
 class SayIn(BaseModel):
@@ -273,21 +296,20 @@ def create_project(body: ProjectIn, db: Session = Depends(get_db)):
         raise HTTPException(400, "没有可用的模型服务商，请先在模型管理里添加")
     p = Project(name=body.name.strip()[:100], brief=body.brief.strip(), constraints=body.constraints.strip(),
                 budget_usd=max(0.0001, body.budget_usd), status="draft", auto_mode=body.auto_mode)
+    specs = _specs_for(body, db)
+    # 领域落库：此前 kind 只参与组建、没写进 projects，交付清单无从报告领域
+    p.kind = (body.kind or "").strip() or team.infer_kind(p.brief)[0]
     db.add(p)
     db.flush()
-    agents = ensure_team(db, p, pids, specs=_specs_for(body, db))
-    # 分配模型：优先 provider 中与该角色 key 匹配的模型。
-    # 此前这里用 TEAM_TEMPLATE.index(...) 定位序号，遇到动态角色会 StopIteration 直接崩。
+    agents = ensure_team(db, p, pids, specs=specs)
+    # 分配模型：先按角色 key 精确命中，再按**声明顺序**的能力找专属槽位。
+    # 此前用集合做 any() 子串匹配，caps_of 返回 set 无序，方法论专家会抢到 mock-reviewer。
     for i, a in enumerate(agents):
         prov = db.get(Provider, a.provider_id)
         models = list((prov.models or {}).keys()) if prov else []
         if not models:
             continue
-        exact = [m for m in models if m.lower().endswith(a.key) or m.lower() == a.key]
-        # 再按能力匹配槽位：文献研究员必须拿到 research 槽，不能按序号轮询乱分。
-        by_cap = [m for m in models
-                  if any(c in m.lower() for c in registry.caps_of(a))]
-        a.model = (exact or by_cap or [models[i % len(models)]])[0]
+        a.model = _slot_for(models, a, i)
     # 用户在创建时显式指定的「角色 → 服务商/模型」覆盖自动分配
     for asg in body.team:
         a = next((x for x in agents if x.key == asg.key), None)
@@ -512,6 +534,7 @@ def project_detail(project_id: str, db: Session = Depends(get_db)):
                           .order_by(SessionRow.created_at)).all()
     return {
         "project": {"id": p.id, "name": p.name, "brief": p.brief, "constraints": p.constraints,
+                    "kind": p.kind or "",
                     "status": p.status, "budget_usd": p.budget_usd, "spent_usd": p.spent_usd,
                     "reserved_usd": p.reserved_usd, "auto_mode": p.auto_mode, "emergency_stop": p.emergency_stop},
         "agents": [{"id": a.id, "key": a.key, "name": a.name, "role": a.role, "model": a.model,
@@ -664,6 +687,59 @@ def artifacts(project_id: str, path: str = Query(""), db: Session = Depends(get_
     rows = db.scalars(q.order_by(Artifact.created_at.desc()).limit(100)).all()
     return [{"id": a.id, "path": a.path, "version": a.version, "size": a.size,
              "sha256": a.sha256[:12], "created_at": a.created_at.isoformat()} for a in rows]
+
+
+# ---------- 交付中心（v0.6：补回 v0.5 被砍掉的导出） ----------
+@router.get("/projects/{project_id}/delivery")
+def delivery_manifest(project_id: str, db: Session = Depends(get_db)):
+    """零成本交付清单：现算文件 sha256，验收结论由任务状态推导，不达标就明说。"""
+    try:
+        return delivery.build_manifest(db, project_id)
+    except KeyError:
+        raise HTTPException(404, "项目不存在") from None
+
+
+@router.get("/projects/{project_id}/delivery/preview")
+def delivery_preview(project_id: str, db: Session = Depends(get_db)):
+    """人可读交付说明（Markdown），与 zip 里的 DELIVERY.md 完全一致。"""
+    try:
+        m = delivery.build_manifest(db, project_id)
+    except KeyError:
+        raise HTTPException(404, "项目不存在") from None
+    return {"markdown": delivery.render_delivery_md(m)}
+
+
+@router.post("/projects/{project_id}/export")
+def export_project(project_id: str, db: Session = Depends(get_db)):
+    """真实打包落盘：产物文件 + DELIVERY.md + manifest.json。不调模型、不花钱。"""
+    try:
+        info = delivery.export_bundle(db, project_id)
+    except KeyError:
+        raise HTTPException(404, "项目不存在") from None
+    add_audit(db, project_id, "用户", "delivery.export",
+              f'{info["filename"]} · {info["file_count"]} 文件 · {info["bytes"]} 字节 · {info["verdict"]}')
+    db.commit()
+    return info
+
+
+@router.get("/projects/{project_id}/export/{filename}")
+def download_export(project_id: str, filename: str):
+    try:
+        p = delivery.safe_export_path(project_id, filename)
+    except (ValueError, FileNotFoundError) as e:
+        raise HTTPException(400, str(e)) from e
+    return FileResponse(p, media_type="application/zip", filename=filename)
+
+
+@router.get("/projects/{project_id}/exports")
+def list_exports(project_id: str):
+    """历史交付包，供重复下载与比对。"""
+    out = []
+    for p in sorted(delivery.EXPORT_DIR.glob(f"{project_id}-*.zip"), reverse=True):
+        out.append({"filename": p.name, "bytes": p.stat().st_size,
+                    "created_at": p.stat().st_mtime,
+                    "download": f"/api/projects/{project_id}/export/{p.name}"})
+    return out
 
 
 # ---------- 审批 ----------

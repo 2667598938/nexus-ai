@@ -13,6 +13,7 @@ import DagView from "./components/DagView.vue";
 import Traces from "./components/Traces.vue";
 import DiffView from "./components/DiffView.vue";
 import CommandPalette from "./components/CommandPalette.vue";
+import Delivery from "./components/Delivery.vue";
 import { PROJECT_STATUS } from "./theme";
 
 const projects = ref([]);
@@ -314,6 +315,7 @@ onUnmounted(() => { if (es.value) es.value.close(); });
         <div class="line"></div>
         <button :class="{ on: view === 'providers' }" @click="view = 'providers'">模型接入</button>
         <button :class="{ on: view === 'team' }" @click="view = 'team'">团队配置</button>
+        <button :class="{ on: view === 'delivery' }" @click="view = 'delivery'">交付中心</button>
         <span class="tab-meta">{{ tasks.length }} 任务 · {{ messages.length }} 条记录</span>
         <button class="cmdk-hint" @click="openPalette">Ctrl+K</button>
       </div>
@@ -332,6 +334,7 @@ onUnmounted(() => { if (es.value) es.value.close(); });
       <Traces v-if="view === 'traces'" :pid="pid" />
       <Costs v-if="view === 'costs'" :pid="pid" />
       <Providers v-if="view === 'providers'" :providers="providers" @refresh="loadProviders" />
+      <Delivery v-if="view === 'delivery'" :pid="pid" :agents="agents" :tasks="tasks" @goto="view = $event.view" />
       <Team v-if="view === 'team'" :project="project" :agents="agents" :providers="providers"
             :busy="busy" @save="saveTeam" />
     </div>

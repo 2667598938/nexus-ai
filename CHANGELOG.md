@@ -292,3 +292,28 @@
 ### 未完成
 
 见 `docs/KNOWN_ISSUES.md`。P0 四项：容器沙箱、真实厂商联调、文件并发保护、审计防篡改。
+
+## 0.6.0b1 —— 产品方向纠偏：审计取证 + 交付能力落地
+
+### 方向纠偏（用户评审成立）
+- 实证确认 **@ 完全没有路由**：全后端 `mention|parse_at|route_to|addressee` 命中 0 次；真发点名消息后新增消息发送者只有「你」。
+- 实证确认 `run_project` 仅在无任务时开一次会，之后只跑任务波次；全部完成即 return，**完成后无法继续交流**。
+- 认领错误：ROADMAP_0.5 擅自把「会议模式、纪要导出」标为非用户诉求并砍掉；ROADMAP_0.6 又一次把内部重构排在协作能力之前。
+- 撤销本轮做偏的「左侧 11 项导航工作台」（仍以功能页面为中心），App.vue / Sidebar.vue 回退，Overview.vue 删除。
+- 新增 `docs/AUDIT_PRODUCT_DRIFT.md`、`docs/REFACTOR_MINIMAL.md`、`docs/ACCEPTANCE_SCENARIOS.md`。核心改动方向：**调度单位由「任务」改为「事件」**，任务流水线降级为工具。
+
+### 交付中心（真实导出，补回被砍能力）
+- 新增 `backend/app/delivery.py`：清单从磁盘现读、sha256 现算；验收结论由任务状态推导，不达标列出具体原因。
+- 新增 5 端点：`GET /delivery`、`GET /delivery/preview`、`POST /export`、`GET /export/{filename}`（防目录穿越）、`GET /exports`。
+- 导出 zip 含产物 + `DELIVERY.md` + `manifest.json`。真实项目 `p_98c70d954c0942` 实测：4 文件 52881 字节，导出 27486 字节，结论「可交付」。
+- `projects.kind` 落库（此前只参与组建、未持久化）。
+
+### 本轮修掉的真实缺陷
+- 交付判定误用 `DONE`，库里真实状态是 `COMPLETED`（实测 42 条）→ 会把所有真实已完成项目误判为未达标。
+- `caps_of` 返回 set 直接进 manifest → `json.dumps` 异常，导出接口必然 500。
+- 模型槽位用无序集合子串匹配 → 多能力成员抢错槽位；改按声明顺序 + 精确槽位优先。
+- 交付清单用 `agent.name` → 历史项目里是人名，违反「不给 AI 取人名」；改用职责名。
+- 审查独立性一刀切把「只做规划」也算产出方 → 真实跨厂商项目被误判不独立；拆为「对成果产出方独立」与「严格级」两级如实分列。
+
+### 测试
+- 单测 **80 passed**（新增 10 项交付中心用例，含人名禁用、独立性两级、防穿越、sha256 现算）。
