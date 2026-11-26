@@ -855,6 +855,11 @@ async def say(project_id: str, body: SayIn, db: Session = Depends(get_db)):
     if guard != "go":
         add_audit(db, p.id, "user", "chat.blocked", f"交流被拒绝：{guard}")
         db.commit()
+    # 新建的聊天项目在第一条消息前是 draft；一旦真正开始对话，就不能再显示“待开始”。
+    # 暂停/完成仍按原状态保留，只有 draft → running 这一步自动推进。
+    if guard == "go" and p.mode == "chat" and p.status == "draft":
+        p.status = "running"
+        db.commit()
     return {"ok": True, "id": m.id, "event_id": ev.id, "addressees": addressees,
             "scheduled": started, "guard": guard, "channel_id": sid}
 

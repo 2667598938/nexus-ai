@@ -1380,3 +1380,4 @@ pre.code {
   .ph-actions button { font-size: 10px; padding: 0 7px; height: 25px; }
   .ph-actions { max-width: 46%; }
 }
+.ph-badge.draft { border-color: #E1E6EF; background: #F7F9FC; color: #667085; }

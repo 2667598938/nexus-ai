@@ -116,6 +116,21 @@ def test_calls_and_budget_endpoints_serialize_unknown(client):
     assert "不记零" in b["note"]
 
 
+def test_first_chat_message_moves_draft_to_running(client):
+    """新建聊天项目第一条消息后不能还显示“待开始”。"""
+    pid = _project()
+    with SessionLocal() as db:
+        p = db.get(Project, pid)
+        p.status = "draft"
+        p.mode = "chat"
+        db.commit()
+    r = client.post(f"/api/projects/{pid}/say", json={"content": "先说说你的计划"})
+    assert r.status_code == 200, r.text
+    assert r.json()["scheduled"] is True
+    with SessionLocal() as db:
+        assert db.get(Project, pid).status == "running"
+
+
 def test_deliveries_endpoint_and_requeue(client):
     pid = _project()
     with SessionLocal() as db:

@@ -40,6 +40,17 @@ const approvals = computed(() => detail.value?.approvals || []);
 const running = computed(() => project.value?.status === "running");
 // P2 项目：只做真实协作通信，不跑旧任务流水线
 const chatMode = computed(() => project.value?.mode === "chat");
+const chatStatusText = computed(() => {
+  const p = project.value;
+  if (!p) return "";
+  if (p.emergency_stop) return "已急停";
+  if (p.status === "paused") return "已暂停";
+  if (p.status === "completed") return "已完成";
+  if (p.status === "stopped") return "已停止";
+  if (p.status === "blocked") return "已阻塞";
+  if (p.status === "draft") return "待开始";
+  return "协作中";
+});
 const legacy = computed(() => !!project.value?.legacy_pipeline);
 const canStart = computed(() => !chatMode.value && !legacy.value && project.value && ["draft", "paused", "blocked"].includes(project.value.status) && !project.value.emergency_stop);
 const spentPct = computed(() => {
@@ -66,6 +77,8 @@ async function refreshAll() {
   await loadProviders();
   projects.value = await api.projects();
   if (!pid.value && projects.value.length) await select(projects.value[0].id);
+  // 没有任何项目时，不再让新用户落到旧登录表单，直接进入新建协作向导。
+  else if (!projects.value.length && !creating.value) startCreate();
 }
 
 async function select(id) {
@@ -219,6 +232,11 @@ async function say(payload) {
   try {
     const r = await api.say(pid.value, content.trim(), cid, quoteOf, supersede);
     if (r.guard && r.guard !== "go") guard.value = r.guard;
+    // 新建聊天项目第一条消息真正触发协作后，后端把 draft 推成 running；
+    // 这里同步本地状态，避免界面仍显示“待开始”。
+    if (r.scheduled && chatMode.value && detail.value?.project?.status === "draft") {
+      detail.value.project.status = "running";
+    }
     if (r.id && !messages.value.some((m) => m.id === r.id)) {
       messages.value.push({
         id: r.id, sender_name: "你", msg_type: "decision",
@@ -385,8 +403,8 @@ onUnmounted(() => { if (es.value) es.value.close(); });
           <div class="ph-main">
             <div class="ph-title">
               {{ project.name }}
-              <span class="ph-badge" :class="chatMode ? 'chat' : project.status">
-                {{ chatMode ? (project.emergency_stop ? "已急停" : project.status === "paused" ? "已暂停" : "协作中") : (PROJECT_STATUS[project.status] || project.status) }}
+              <span class="ph-badge" :class="chatMode ? (project.status === 'draft' ? 'draft' : 'chat') : project.status">
+                {{ chatMode ? chatStatusText : (PROJECT_STATUS[project.status] || project.status) }}
               </span>
             </div>
             <div class="ph-brief">{{ project.brief || "暂无项目描述" }}</div>

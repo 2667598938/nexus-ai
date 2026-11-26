@@ -15,6 +15,17 @@ const props = defineProps({
 const emit = defineEmits(["act", "decide", "requeue"]);
 
 const chatMode = computed(() => props.project && props.project.mode === "chat");
+const chatStatusText = computed(() => {
+  const p = props.project;
+  if (!p) return "";
+  if (p.emergency_stop) return "已急停";
+  if (p.status === "paused") return "已暂停";
+  if (p.status === "completed") return "已完成";
+  if (p.status === "stopped") return "已停止";
+  if (p.status === "blocked") return "已阻塞";
+  if (p.status === "draft") return "待开始";
+  return "协作中";
+});
 const pendingDels = computed(() => props.deliveries.filter((d) => d.state === "pending"));
 const answeredDels = computed(() => props.deliveries.filter((d) => d.state === "answered"));
 const failedDels = computed(() => props.deliveries.filter((d) => ["declined", "expired"].includes(d.state)));
@@ -49,7 +60,7 @@ const pendingApprovals = computed(() => props.approvals.filter((a) => a.status =
   <aside class="right">
     <div class="panel-h">
       <h3>{{ chatMode ? "协作状态" : "执行状态" }}</h3>
-      <span class="x">{{ chatMode ? (project.emergency_stop ? "已急停" : "协作中") : (PROJECT_STATUS[project.status] || project.status) }}</span>
+      <span class="x">{{ chatMode ? chatStatusText : (PROJECT_STATUS[project.status] || project.status) }}</span>
     </div>
 
     <template v-if="chatMode">

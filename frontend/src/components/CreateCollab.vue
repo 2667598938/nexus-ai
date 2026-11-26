@@ -71,7 +71,7 @@ function roleTone(i) {
 }
 function deriveName(text) {
   let t = text.trim().split(/[。！？\n，,]/)[0].trim();
-  t = t.replace(/^(我想|我要|我需要|帮我|请帮我|请|需要|想要)(开发|做|构建|设计|研究|写|策划|制定)?(一个|一款|一份|一篇)?/, "");
+  t = t.replace(/^(我想|我要|我需要|帮我|请帮我|请|需要|想要)?(开发|做|构建|设计|研究|写|策划|制定)?(一个|一款|一份|一篇)?/, "");
   return (t || text.trim()).slice(0, 22);
 }
 
