@@ -99,7 +99,7 @@ async function selfcheck() {
 
         <div class="side-label" style="margin:10px 0 4px;padding:0 6px">审计日志</div>
         <div v-for="a in audit" :key="a.id" class="tool-line">
-          <span style="color:#c2cad9">{{ a.actor }}</span><span style="color:var(--faint)"> · {{ a.action }}</span>
+          <span style="color:var(--muted)">{{ a.actor }}</span><span style="color:var(--faint)"> · {{ a.action }}</span>
           <div class="sub">{{ a.detail }}</div>
         </div>
         <div v-if="!audit.length" class="empty">暂无</div>
@@ -151,3 +151,4 @@ async function selfcheck() {
     </div>
   </div>
 </template>
+

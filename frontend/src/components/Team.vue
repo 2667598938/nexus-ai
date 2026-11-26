@@ -39,6 +39,7 @@ function init() {
     id: a.id, key: a.key, name: a.name, role: a.role,
     provider_id: a.provider_id, model: a.model, tools: (a.tools || []).join(" / "),
     capabilities: a.capabilities || [], charter: a.charter || "",
+    capability_level: a.capability_level || "full", degraded_reason: a.degraded_reason || "",
   }));
 }
 watch(() => props.agents, init, { deep: true, immediate: true });
@@ -129,6 +130,16 @@ async function removeRow(r) {
   try { await api.removeAgent(props.project.id, r.id); emit("changed"); }
   catch (e) { err.value = String(e.message || e); }
 }
+
+async function restoreCapability(r) {
+  err.value = "";
+  try {
+    await api.setCapability(props.project.id, r.id, "full", "");
+    r.capability_level = "full";
+    r.degraded_reason = "";
+    emit("changed");
+  } catch (e) { err.value = String(e.message || e); }
+}
 </script>
 
 <template>
@@ -200,11 +211,17 @@ async function removeRow(r) {
         <div v-for="r in rows" :key="r.key" class="team-row">
           <div class="team-role">
             <b>{{ agentRole(r) }}</b>
+            <span v-if="r.capability_level !== 'full'" class="cap-limited"
+                  :title="r.degraded_reason || '该模型长期未稳定遵循结构化输出'">能力受限 · 仅发言</span>
             <div class="cap-chips">
               <i v-for="c in r.capabilities" :key="c" class="cap" :class="{ rev: c === 'review' }">
                 {{ capCn(c) }}
               </i>
               <i v-if="!r.capabilities.length" class="cap none">未声明能力</i>
+            </div>
+            <div v-if="r.capability_level !== 'full'" class="degraded">
+              {{ r.degraded_reason || "未记录原因" }}
+              <button class="ghost sm" @click="restoreCapability(r)">恢复完整能力</button>
             </div>
             <div v-if="r.charter" class="charter">{{ r.charter }}</div>
           </div>

@@ -8,16 +8,46 @@ const props = defineProps({
   agents: { type: Array, default: () => [] },
   status: { type: String, default: "" },
   running: { type: Boolean, default: false },
+  deliveries: { type: Array, default: () => [] },
+  legacy: { type: Boolean, default: false },
+  mode: { type: String, default: "" },
+  guard: { type: String, default: "go" },
 });
 const emit = defineEmits(["say"]);
 
 const text = ref("");
 const expanded = ref(new Set());
+const quoteOf = ref("");
+const quoteText = ref("");
+const supersede = ref(false);
 
 const TYPE_LABEL = {
   proposal: "立场", objection: "质疑", decision: "裁决", task_assignment: "派工",
   task_result: "交付", review: "审查", tool_call: "工具", status_update: "状态",
+  answer: "回答", user_message: "发言", agent_question: "提问", collab_invite: "邀请",
+  limit_reached: "已达安全上限", budget_paused: "预算暂停", system_note: "系统",
+  converged: "自然结束",
 };
+
+const DELIVERY_STATE = {
+  pending: "待处理", seen: "处理中", answered: "已回复", declined: "已拒绝", expired: "已结束",
+};
+const REASON_TEXT = { mention: "点名", role: "职责", chair: "主控", broadcast: "广播", invited: "受邀" };
+
+const readOnly = computed(() => props.legacy);
+const blocked = computed(() => props.guard !== "go");
+const canWrite = computed(() => !readOnly.value && !blocked.value);
+
+function deliveriesOf(id) {
+  return (props.deliveries || []).filter((d) => d.msg_id === id);
+}
+function quotedOf(m) {
+  if (!m.quote_of) return null;
+  return props.messages.find((x) => x.id === m.quote_of) || null;
+}
+function isSystem(m) {
+  return m.sender_agent_id === "system" || m.sender_type === "system";
+}
 
 function agentOf(m) {
   return props.agents.find((a) => a.id === m.sender_agent_id) || null;
@@ -221,15 +251,35 @@ onMounted(() => {
 });
 onUpdated(() => { measure(); });
 
-const canSend = computed(() => text.value.trim().length > 0);
+const canSend = computed(() => text.value.trim().length > 0 && canWrite.value);
+function newClientId() {
+  try { return crypto.randomUUID(); } catch { return "c" + Date.now() + Math.random().toString(16).slice(2); }
+}
 function send() {
   if (!canSend.value) return;
-  emit("say", text.value);
+  emit("say", {
+    content: text.value.trim(), clientMessageId: newClientId(),
+    quoteOf: quoteOf.value, supersede: supersede.value && !!quoteOf.value,
+  });
   text.value = "";
+  quoteOf.value = "";
+  quoteText.value = "";
+  supersede.value = false;
   stick.value = true;
 }
+function quote(m) {
+  quoteOf.value = m.id;
+  supersede.value = false;
+  const t = (m.content || "").replace(/\s+/g, " ").slice(0, 90);
+  quoteText.value = (isUser(m) ? "你" : whoOf(m)) + "：" + t;
+}
+function clearQuote() {
+  quoteOf.value = "";
+  quoteText.value = "";
+  supersede.value = false;
+}
 function mention(a) {
-  text.value = (text.value ? text.value + " " : "") + "@" + agentShort(a) + " ";
+  text.value = (text.value ? text.value + " " : "") + "@" + (a.display_name || agentRole(a)) + " ";
 }
 </script>
 
@@ -238,7 +288,8 @@ function mention(a) {
     <div class="meeting-inner">
       <div v-if="!blocks.length" class="empty" style="padding:64px 0 40px">
         <div style="font-size:12px;color:var(--muted)">还没有讨论记录</div>
-        <div style="margin-top:6px">点右上角「启动」后，团队先开会，再动手</div>
+        <div style="margin-top:6px" v-if="readOnly">旧项目为只读：可查看历史、文件与导出，暂不能继续发言</div>
+        <div style="margin-top:6px" v-else>在下方 @ 一位成员，或直接说明目标，被点名的人会真实调用模型作答</div>
       </div>
 
       <div v-if="virtualOn && win.padTop" :style="{ height: win.padTop + 'px' }"></div>
@@ -253,10 +304,26 @@ function mention(a) {
           <div class="uhead">
             <span>你</span>
             <span class="utag">项目负责人</span>
+            <span v-if="b.m.state === 'superseded'" class="sup-tag">已被取代</span>
             <span class="time">{{ hhmm(b.m) }}</span>
           </div>
+          <div v-if="quotedOf(b.m)" class="quoted">
+            引用 {{ whoOf(quotedOf(b.m)) }}<span v-if="quotedOf(b.m).state === 'superseded'" class="sup-tag">已取代</span>：{{ (quotedOf(b.m).content || '').slice(0, 90) }}
+          </div>
           <div class="content md" v-html="fmt(b.m.content)"></div>
+          <div v-if="(b.m.addressee_ids || []).length" class="uaddr">
+            <span v-for="aid in b.m.addressee_ids" :key="aid">@{{ (agents.find(a => a.id === aid) || {}).display_name || (agents.find(a => a.id === aid) || {}).role || '成员' }}</span>
+          </div>
         </div>
+
+        <!-- 系统消息：上限、预算、暂停。必须显式区别于成员发言，不能伪装成讨论结论 -->
+        <template v-else-if="isSystem(b.m)">
+          <div class="syscard" :class="b.m.msg_type">
+            <span class="sysbadge">{{ TYPE_LABEL[b.m.msg_type] || "系统" }}</span>
+            <div class="sysbody" v-html="fmt(b.m.content)"></div>
+            <span class="time">{{ hhmm(b.m) }}</span>
+          </div>
+        </template>
 
         <!-- AI 成员：带身份色条的消息卡 -->
         <template v-else>
@@ -269,16 +336,26 @@ function mention(a) {
               <span class="type" :class="'type-' + (b.m.msg_type || 'status_update')">
                 {{ TYPE_LABEL[b.m.msg_type] || b.m.msg_type }}
               </span>
+              <span v-if="agentOf(b.m) && agentOf(b.m).capability_level === 'limited'" class="cap-limited"
+                    :title="agentOf(b.m).degraded_reason || '该模型未稳定遵循结构化输出，已降级为仅发言'">
+                能力受限
+              </span>
+              <span v-if="b.m.state === 'superseded'" class="sup-tag">已被取代</span>
               <span class="spacer"></span>
+              <button class="quote-btn" title="引用这条发言" @click="quote(b.m)">引用</button>
               <span v-if="b.tokens || b.cost" class="meta-inline">{{ b.tokens }} tok · ${{ b.cost.toFixed(4) }}</span>
               <span class="time">{{ hhmm(b.m) }}</span>
+            </div>
+
+            <div v-if="quotedOf(b.m)" class="quoted">
+              引用 {{ whoOf(quotedOf(b.m)) }}<span v-if="quotedOf(b.m).state === 'superseded'" class="sup-tag">已取代</span>：{{ (quotedOf(b.m).content || '').slice(0, 90) }}
             </div>
 
             <template v-if="b.kind === 'files'">
               <div class="pay">
                 <div class="pay-head">
                   <span class="badge ok">交付</span>
-                  <span style="color:#c2cad9">{{ b.summary || "产出文件" }}</span>
+                  <span style="color:var(--muted)">{{ b.summary || "产出文件" }}</span>
                   <span class="spacer" style="flex:1"></span>
                   <span v-if="b.merged > 1" style="font-size:10px;color:var(--faint)">合并 {{ b.merged }} 条记录</span>
                   <span style="font-family:var(--mono);font-size:10px;color:var(--faint)">{{ b.files.length }} 个文件</span>
@@ -328,7 +405,7 @@ function mention(a) {
                   <span class="badge" :class="b.j.verdict === 'PASS' ? 'ok' : 'bad'">
                     {{ b.j.verdict }}
                   </span>
-                  <span style="color:#c2cad9">{{ b.j.note || "审查结论" }}</span>
+                  <span style="color:var(--muted)">{{ b.j.note || "审查结论" }}</span>
                   <span class="spacer" style="flex:1"></span>
                   <span v-if="(b.j.issues || []).length" style="font-size:10px;color:var(--faint)">
                     {{ b.j.issues.length }} 个问题
@@ -349,7 +426,7 @@ function mention(a) {
               <div class="pay">
                 <div class="pay-head">
                   <span class="badge">任务拆解</span>
-                  <span style="color:#c2cad9">{{ b.j.tasks.length }} 个任务</span>
+                  <span style="color:var(--muted)">{{ b.j.tasks.length }} 个任务</span>
                 </div>
                 <div v-for="(t, n) in b.j.tasks" :key="n" class="pay-row">
                   <span style="color:var(--faint);width:14px">{{ n + 1 }}</span>
@@ -369,6 +446,16 @@ function mention(a) {
                 {{ expanded.has(b.id) ? "收起" : "展开全文" }}
               </div>
             </template>
+
+            <!-- 投递状态：这条发言叫醒了谁、对方处理到哪一步 -->
+            <div v-if="deliveriesOf(b.m.id).length" class="dchips">
+              <span v-for="d in deliveriesOf(b.m.id)" :key="d.id" class="dchip" :class="'d-' + d.state">
+                → {{ d.recipient_name || d.recipient_id }}
+                <i>{{ (d.reasons || []).map(r => REASON_TEXT[r] || r).join("·") }}</i>
+                <b>{{ DELIVERY_STATE[d.state] || d.state }}</b>
+                <em v-if="d.decline_reason">（{{ d.decline_reason }}）</em>
+              </span>
+            </div>
           </div>
         </template>
       </div>
@@ -388,15 +475,29 @@ function mention(a) {
   </div>
 
   <div class="composer">
-    <div class="composer-box">
-      <textarea v-model="text" placeholder="补充约束，或 @某位成员 —— 会写入项目记忆并影响后续决策"
+    <div v-if="readOnly" class="composer-lock">
+      旧执行引擎项目：P2 期间只读。历史、文件与导出仍可查看；复制为新协作项目（P3）后才能继续发言。
+    </div>
+    <div v-else-if="blocked" class="composer-lock warn">
+      交流已暂停（{{ guard === "budget" ? "预算耗尽" : "项目已停止" }}）。已有成果与进度保留，补充预算或解除停止后可继续。
+    </div>
+    <div class="composer-box" :class="{ disabled: !canWrite }">
+      <div v-if="quoteText" class="quote-preview">
+        <span>{{ quoteText }}</span>
+        <label class="sup-check">
+          <input type="checkbox" v-model="supersede" /> 以此为新结论
+        </label>
+        <button class="ghost sm" @click="clearQuote">取消引用</button>
+      </div>
+      <textarea v-model="text" :disabled="!canWrite"
+                :placeholder="readOnly ? '该项目只读，不能继续发言' : '直接说目标，或 @某位成员 —— 被点名的人会真实调用模型回答'"
                 @keydown.enter.exact.prevent="send"></textarea>
       <div class="composer-bar">
-        <span class="hint">Enter 发送</span>
+        <span class="hint">Enter 发送 · 可点消息上的「引用」带入上下文</span>
         <span v-if="virtualOn" class="hint">虚拟滚动 {{ visible.length }}/{{ blocks.length }}</span>
         <span class="spacer"></span>
-        <button v-for="a in agents.slice(0, 6)" :key="a.id" class="ghost sm"
-                :title="'@' + agentRole(a)" @click="mention(a)">@{{ agentShort(a) }}</button>
+        <button v-for="a in agents.slice(0, 8)" :key="a.id" class="ghost sm"
+                :disabled="!canWrite" :title="'@' + agentRole(a)" @click="mention(a)">@{{ agentShort(a) }}</button>
         <button class="primary sm" :disabled="!canSend" @click="send">发送</button>
       </div>
     </div>

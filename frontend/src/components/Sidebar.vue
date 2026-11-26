@@ -29,13 +29,15 @@ function pctOf(p) {
         <span class="pdot" :style="{ background: DOT[p.status] || 'var(--faint)' }"
               :title="PROJECT_STATUS[p.status] || p.status"></span>
         <span class="nm">{{ p.name }}</span>
-        <span class="count" style="margin-left:auto">{{ p.tasks_done }}/{{ p.tasks_total }}</span>
+        <span class="count" style="margin-left:auto">
+          {{ p.mode === 'chat' ? '协作' : p.tasks_done + '/' + p.tasks_total }}
+        </span>
       </div>
-      <div class="mini"><i :style="{ width: pctOf(p) + '%' }"></i></div>
+      <div v-if="p.mode !== 'chat'" class="mini"><i :style="{ width: pctOf(p) + '%' }"></i></div>
     </div>
     <div v-if="!projects.length" class="empty">还没有项目</div>
 
-    <div class="side-label"><span>AI 研发团队</span><span>{{ agents.length }}</span></div>
+    <div class="side-label"><span>AI 协作团队</span><span>{{ agents.length }}</span></div>
     <div v-for="a in agents" :key="a.id" class="member">
       <span class="avatar" :style="{ background: agentColor(a), width: '16px', height: '16px', fontSize: '9px' }">
         {{ roleChar(a) }}

@@ -13,11 +13,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import calls as calls_mod
 from . import codegen, collab, dag, delivery, engine, registry, team, tools
 from .agents import TEAM_TEMPLATE, ensure_team, vendor_of, who
 from .config import APP_VERSION, MAX_TOKENS_DEFAULT, WORKSPACE_DIR, decrypt_secret, encrypt_secret, mask_secret
 from .db import (
-    Agent, Approval, Artifact, AuditLog, Checkpoint, CollabEvent, Decision, MemoryEntry, Message, Project,
+    Agent, Approval, Artifact, AuditLog, Checkpoint, CollabEvent, Decision, Delivery, MemoryEntry,
+    Message, ModelCall, Project,
     Provider, SessionLocal, SessionRow, Span, Task, TaskAttempt, ToolCall, UsageRecord,
     add_audit, get_db, new_id, now,
 )
@@ -119,6 +121,12 @@ def _slot_for(models: list[str], agent: Any, index: int) -> str:
 
 class SayIn(BaseModel):
     content: str
+    # 客户端请求唯一标识：网络重试/双击不得变成两条消息、两次模型调用
+    client_message_id: str = ""
+    quote_of: str = ""
+    # 引用旧结论并显式声明"以此为准"：旧消息标 superseded，新消息记录 supersedes 链
+    supersede: bool = False
+    channel_id: str = ""
 
 
 class DecideIn(BaseModel):
@@ -131,6 +139,19 @@ def _pid(project_id: str, db: Session) -> Project:
     if not p:
         raise HTTPException(404, "项目不存在")
     return p
+
+
+def _can_run(p: Project) -> None:
+    """P2 冻结策略：旧执行引擎项目只读（查看历史/文件/导出），不允许再跑或再发言。
+
+    新旧引擎尚未统一，让旧项目继续说话会让人误以为新系统又坏了。
+    """
+    if p.legacy_pipeline:
+        raise HTTPException(409, "该项目属于旧执行引擎，P2 期间只支持查看历史、文件与导出；"
+                                 "复制为新协作项目（P3）后才能继续。")
+    if (p.mode or "") == "chat":
+        raise HTTPException(409, "P2 只做真实协作通信：任务派发、写文件与自动执行在 P3 开放。"
+                                 "请直接在群里 @ 成员讨论。")
 
 
 # ---------- 模型服务商 ----------
@@ -299,6 +320,8 @@ def create_project(body: ProjectIn, db: Session = Depends(get_db)):
     specs = _specs_for(body, db)
     # 领域落库：此前 kind 只参与组建、没写进 projects，交付清单无从报告领域
     p.kind = (body.kind or "").strip() or team.infer_kind(p.brief)[0]
+    # P2 项目只做真实协作通信；任务流水线（写文件/跑命令/审查）属于 P3+
+    p.mode = "chat"
     db.add(p)
     db.flush()
     agents = ensure_team(db, p, pids, specs=specs)
@@ -432,9 +455,34 @@ def add_agent(project_id: str, body: AgentIn, db: Session = Depends(get_db)):
     return {"id": a.id, "key": key, "capabilities": caps}
 
 
+class CapabilityIn(BaseModel):
+    level: str = Field(pattern="^(full|limited|auto)$")
+    reason: str = ""
+
+
+@router.post("/projects/{project_id}/agents/{agent_id}/capability")
+def set_capability(project_id: str, agent_id: str, body: CapabilityIn,
+                   db: Session = Depends(get_db)):
+    """显式降级/恢复成员能力。
+
+    长期无法遵循结构化输出的模型可以降级为「仅发言」，但必须记录原因、界面可见，
+    并且用户可以恢复；不允许把降级后的普通发言冒充结构化协作成功。
+    """
+    p = _pid(project_id, db)
+    a = db.get(Agent, agent_id)
+    if not a or a.project_id != p.id:
+        raise HTTPException(404, "成员不存在")
+    a.capability_level = body.level
+    a.degraded_reason = body.reason.strip()[:300] if body.level != "full" else ""
+    db.commit()
+    add_audit(db, p.id, "user", "agent.capability",
+              f"{a.display_name or a.role} → {body.level}｜{body.reason[:120]}")
+    db.commit()
+    return {"id": a.id, "level": a.capability_level, "reason": a.degraded_reason}
+
+
 @router.delete("/projects/{project_id}/agents/{agent_id}")
 def remove_agent(project_id: str, agent_id: str, db: Session = Depends(get_db)):
-    """移除智能体。主持与最后一名独立审查方不可删——删了就退化成单模型自评。"""
     p = _pid(project_id, db)
     if p.status == "running":
         raise HTTPException(400, "项目正在运行，先暂停再改团队")
@@ -474,6 +522,7 @@ async def retry_task(project_id: str, task_id: str, body: RetryIn | None = None,
     兜住——否则连点几次就等于无限重试，页面不会有任何阻拦。
     """
     p = _pid(project_id, db)
+    _can_run(p)
     t = db.get(Task, task_id)
     if not t or t.project_id != p.id:
         raise HTTPException(404, "任务不存在")
@@ -517,6 +566,7 @@ def list_projects(db: Session = Depends(get_db)):
             "id": p.id, "name": p.name, "status": p.status, "budget_usd": p.budget_usd,
             "spent_usd": p.spent_usd, "reserved_usd": p.reserved_usd, "auto_mode": p.auto_mode,
             "tasks_total": len(tasks), "tasks_done": done, "created_at": p.created_at.isoformat(),
+            "mode": p.mode or "", "legacy_pipeline": bool(p.legacy_pipeline),
         })
     return out
 
@@ -536,8 +586,13 @@ def project_detail(project_id: str, db: Session = Depends(get_db)):
         "project": {"id": p.id, "name": p.name, "brief": p.brief, "constraints": p.constraints,
                     "kind": p.kind or "",
                     "status": p.status, "budget_usd": p.budget_usd, "spent_usd": p.spent_usd,
-                    "reserved_usd": p.reserved_usd, "auto_mode": p.auto_mode, "emergency_stop": p.emergency_stop},
+                    "reserved_usd": p.reserved_usd, "auto_mode": p.auto_mode, "emergency_stop": p.emergency_stop,
+                    "legacy_pipeline": bool(p.legacy_pipeline), "mode": p.mode or "",
+                    "depth_level": p.depth_level, "max_depth": p.max_depth,
+                    "max_rounds": p.max_rounds},
         "agents": [{"id": a.id, "key": a.key, "name": a.name, "role": a.role, "model": a.model,
+                    "display_name": a.display_name or a.role, "capability_level": a.capability_level or "full",
+                    "degraded_reason": a.degraded_reason or "",
                     "tools": a.tools, "enabled": a.enabled, "calls_used": a.calls_used, "max_calls": a.max_calls,
                     "capabilities": sorted(registry.caps_of(a)), "charter": a.charter or "",
                     "provider_id": a.provider_id, "vendor": vendor_of(db, a)} for a in agents],
@@ -546,10 +601,16 @@ def project_detail(project_id: str, db: Session = Depends(get_db)):
                    "acceptance": t.acceptance, "attempts": t.attempts, "max_attempts": t.max_attempts,
                    "cost_usd": t.cost_usd, "review_note": t.review_note, "deliverable": t.deliverable,
                    "outputs": t.outputs or [], "wave": t.wave or 0} for t in tasks],
-        "messages": [{"id": m.id, "session_id": m.session_id, "sender_agent_id": m.sender_agent_id,
-                      "sender_name": m.sender_name, "msg_type": m.msg_type, "content": m.content,
+        "messages": [{"id": m.id, "session_id": m.session_id, "channel_id": m.channel_id,
+                      "seq": m.seq, "sender_agent_id": m.sender_agent_id,
+                      "sender_name": m.sender_name, "sender_type": m.sender_type or "",
+                      "msg_type": m.msg_type, "content": m.content,
+                      "addressee_ids": m.addressee_ids or [], "depth": m.depth,
+                      "quote_of": m.quote_of or "", "state": m.state or "",
                       "model": m.model, "cost_usd": m.cost_usd, "task_id": m.task_id,
-                      "tokens": m.prompt_tokens + m.completion_tokens, "created_at": m.created_at.isoformat()} for m in msgs],
+                      "meta": m.meta or {},
+                      "tokens": m.prompt_tokens + m.completion_tokens,
+                      "created_at": m.created_at.isoformat()} for m in msgs],
         "approvals": [{"id": a.id, "kind": a.kind, "reason": a.reason, "impact": a.impact,
                        "est_cost": a.est_cost, "status": a.status, "task_id": a.task_id} for a in approvals],
         "decisions": [{"id": d.id, "code": d.code, "topic": d.topic, "rationale": d.rationale,
@@ -564,6 +625,7 @@ def project_detail(project_id: str, db: Session = Depends(get_db)):
 @router.post("/projects/{project_id}/start")
 async def start_project(project_id: str, db: Session = Depends(get_db)):
     p = _pid(project_id, db)
+    _can_run(p)
     if p.emergency_stop:
         raise HTTPException(409, "项目已处于紧急停止状态，请先解除")
     if p.status == "running":
@@ -590,6 +652,7 @@ def pause_project(project_id: str, db: Session = Depends(get_db)):
 @router.post("/projects/{project_id}/resume")
 async def resume_project(project_id: str, db: Session = Depends(get_db)):
     p = _pid(project_id, db)
+    _can_run(p)
     if p.emergency_stop:
         raise HTTPException(409, "紧急停止未解除")
     p.status = "running"
@@ -633,37 +696,170 @@ def unlock_project(project_id: str, db: Session = Depends(get_db)):
 async def say(project_id: str, body: SayIn, db: Session = Depends(get_db)):
     """真路由：解析 @ → 写 user_message 事件 → 唤醒协作循环让被点名成员真实作答。
 
-    旧实现只存消息 + 写记忆 + 广播，@ 完全不生效（实证：新增消息发送者只有用户本人）。
-    必须是 async：同步端点会被 FastAPI 丢进线程池，那里没有事件循环，
-    asyncio.create_task 会抛 no running event loop（真跑打到过 500）。
+    P2 三个硬要求：
+    - 幂等：同一 (project, client_message_id) 重发只返回原消息与既有投递，不再调模型；
+    - 旧项目禁发言：新旧执行引擎未统一，旧项目只允许查看/导出；
+    - 交流不消费任务状态：completed / paused 仍可说话，只有急停/停止/预算耗尽才拒绝。
     """
     p = _pid(project_id, db)
     text = body.content.strip()
     if not text:
         raise HTTPException(400, "内容为空")
+    if p.legacy_pipeline:
+        raise HTTPException(409, "该项目由旧执行引擎创建，P2 期间只支持查看历史、文件与导出；"
+                                 "暂不允许继续发言（将在 P3 支持复制为新的协作项目后恢复）")
+
+    # 幂等：客户端重试不应产生第二条消息，也不应再次触发模型调用
+    cid = (body.client_message_id or "").strip()
+    if cid:
+        old = db.scalars(select(Message).where(
+            Message.project_id == p.id, Message.client_message_id == cid)).first()
+        if old:
+            dls = collab.list_deliveries(db, p.id)
+            return {"ok": True, "id": old.id, "dup": True, "addressees": old.addressee_ids or [],
+                    "deliveries": [d for d in dls if d["msg_id"] == old.id], "guard": "go"}
+
     addressees, unknown = collab.parse_mentions(db, p.id, text)
     if unknown:
         names = [a.role or a.name for a in db.scalars(select(Agent).where(Agent.project_id == p.id)).all()]
         raise HTTPException(400, f"团队里没有「{'、'.join(unknown)}」。当前成员：{'、'.join(names)}")
-    sess = db.scalars(select(SessionRow).where(SessionRow.project_id == p.id)
-                      .order_by(SessionRow.created_at.desc())).first()
-    sid = sess.id if sess else ""
-    m = Message(project_id=p.id, session_id=sid, sender_agent_id="user", sender_name="你",
-                msg_type="decision", content=text)
+
+    sid = (body.channel_id or "").strip()
+    sess = db.get(SessionRow, sid) if sid else None
+    if sess and sess.project_id != p.id:
+        raise HTTPException(400, "频道不属于该项目")
+    if not sess:
+        sess = db.scalars(select(SessionRow).where(SessionRow.project_id == p.id)
+                          .order_by(SessionRow.created_at.desc())).first()
+    if not sess:
+        sess = SessionRow(project_id=p.id, topic="主群", kind="public", title="主群")
+        db.add(sess)
+        db.flush()
+    sid = sess.id
+
+    m = Message(project_id=p.id, session_id=sid, channel_id=sid, sender_agent_id="user",
+                sender_name="你", sender_type="user", msg_type="decision", content=text,
+                addressee_ids=addressees, depth=0, client_message_id=cid,
+                quote_of=(body.quote_of or ""), state="visible")
     db.add(m)
-    db.add(MemoryEntry(project_id=p.id, scope="team", content=f"项目负责人补充约束：{text}", source="user", pinned=True))
+    db.flush()
+    if body.supersede:
+        if not body.quote_of:
+            raise HTTPException(400, "声明取代旧结论时必须引用被取代的那条消息")
+        old = db.get(Message, body.quote_of)
+        if not old or old.project_id != p.id:
+            raise HTTPException(400, "被取代的消息不存在或不属于该项目")
+        old.state = "superseded"
+        old.meta = {**(old.meta or {}), "superseded_by": m.id}
+        m.meta = {"supersedes": old.id}
+    db.add(MemoryEntry(project_id=p.id, scope="team", content=f"项目负责人补充约束：{text}",
+                       source="user", pinned=True))
     db.commit()
+    if body.supersede:
+        add_audit(db, p.id, "user", "message.supersede",
+                  f"{body.quote_of} → {m.id}")
     ev = collab.emit(db, p.id, "user_message", actor="user", addressees=addressees,
-                     payload={"text": text, "message_id": m.id})
+                     payload={"text": text, "message_id": m.id},
+                     )
     engine.bus.publish(p.id, {"type": "agent:message", "agent": "你", "role": "项目负责人",
-                              "msg_type": "decision", "content": text, "model": "", "cost": 0, "tokens": 0})
+                              "msg_type": "decision", "content": text, "model": "", "cost": 0,
+                              "tokens": 0, "id": m.id, "addressees": addressees})
     guard = collab.chat_guard(db, p)
     started = collab.wake(p.id) if guard == "go" else False
     if guard != "go":
         add_audit(db, p.id, "user", "chat.blocked", f"交流被拒绝：{guard}")
         db.commit()
     return {"ok": True, "id": m.id, "event_id": ev.id, "addressees": addressees,
-            "scheduled": started, "guard": guard}
+            "scheduled": started, "guard": guard, "channel_id": sid}
+
+
+@router.get("/projects/{project_id}/deliveries")
+def project_deliveries(project_id: str, state: str = "", db: Session = Depends(get_db)):
+    """投递台账：谁因为哪条消息、什么原因、被要求做什么，现在到哪一步。"""
+    p = _pid(project_id, db)
+    rows = collab.list_deliveries(db, p.id, state)
+    agents = {a.id: (a.display_name or a.role) for a in db.scalars(
+        select(Agent).where(Agent.project_id == p.id)).all()}
+    for r in rows:
+        r["recipient_name"] = agents.get(r["recipient_id"], r["recipient_id"])
+    return {"deliveries": rows, "pending": sum(1 for r in rows if r["state"] == "pending")}
+
+
+@router.post("/projects/{project_id}/deliveries/{delivery_id}/requeue")
+async def requeue_delivery(project_id: str, delivery_id: str, db: Session = Depends(get_db)):
+    """人工重投：原地复用投递记录（attempt+1），不新增行、不绕过深度与配额检查。"""
+    p = _pid(project_id, db)
+    dl = db.scalars(select(Delivery).where(Delivery.id == delivery_id,
+                                           Delivery.project_id == p.id)).first()
+    if not dl:
+        raise HTTPException(404, "投递不存在")
+    if not collab.requeue_delivery(db, dl, "user"):
+        raise HTTPException(409, "该投递仍在 pending，无需重投")
+    add_audit(db, p.id, "user", "delivery.requeue", f"delivery={dl.id}")
+    db.commit()
+    started = collab.wake(p.id)
+    return {"ok": True, "id": dl.id, "attempt": dl.attempt, "scheduled": started}
+
+
+@router.get("/projects/{project_id}/calls")
+def project_calls(project_id: str, state: str = "", limit: int = 100,
+                  db: Session = Depends(get_db)):
+    p = _pid(project_id, db)
+    q = select(ModelCall).where(ModelCall.project_id == p.id)
+    if state:
+        q = q.where(ModelCall.state == state)
+    rows = db.scalars(q.order_by(ModelCall.created_at.desc()).limit(max(1, min(limit, 500)))).all()
+    return {"calls": [_call_dict(c) for c in rows],
+            "unknown": sum(1 for c in rows if c.state == "unknown")}
+
+
+@router.get("/calls/{call_id}")
+def call_detail(call_id: str, db: Session = Depends(get_db)):
+    c = db.get(ModelCall, call_id)
+    if not c:
+        raise HTTPException(404, "调用不存在")
+    return _call_dict(c, full=True)
+
+
+def _call_dict(c: ModelCall, full: bool = False) -> dict[str, Any]:
+    d = {
+        "id": c.id, "project_id": c.project_id, "agent_id": c.agent_id, "provider": c.provider,
+        "model": c.model, "state": c.state, "attempt": c.attempt,
+        "reserved_usd": c.reserved_usd, "cost_usd": c.cost_usd, "estimated": bool(c.estimated),
+        "prompt_tokens": c.prompt_tokens, "completion_tokens": c.completion_tokens,
+        "error_code": c.error_code, "error": c.error_note, "msg_id": c.msg_id,
+        "delivery_id": c.delivery_id, "output_msg_id": c.output_msg_id,
+        "latency_ms": c.latency_ms, "created_at": _iso(c.created_at),
+        "updated_at": _iso(c.updated_at),
+    }
+    if full:
+        d["response_text"] = c.response_text or ""
+        d["response_hash"] = c.response_hash or ""
+    return d
+
+
+def _iso(v) -> str:
+    return v.isoformat() if v else ""
+
+
+@router.get("/projects/{project_id}/budget")
+def project_budget(project_id: str, db: Session = Depends(get_db)):
+    """预算真账：已花、被预留、剩余，以及 unknown 调用占着多少。"""
+    p = _pid(project_id, db)
+    rows = db.scalars(select(ModelCall).where(ModelCall.project_id == p.id)).all()
+    unknown = [c for c in rows if c.state == "unknown"]
+    by_state: dict[str, int] = {}
+    for c in rows:
+        by_state[c.state] = by_state.get(c.state, 0) + 1
+    remaining = round(p.budget_usd - p.spent_usd - p.reserved_usd, 6)
+    return {
+        "budget_usd": p.budget_usd, "spent_usd": p.spent_usd, "reserved_usd": p.reserved_usd,
+        "remaining_usd": remaining, "percent": (p.spent_usd / p.budget_usd) if p.budget_usd else 0,
+        "calls_by_state": by_state,
+        "unknown_calls": len(unknown),
+        "unknown_reserved_usd": round(sum(float(c.reserved_usd or 0) for c in unknown), 6),
+        "note": "unknown 表示请求可能已计费但没有结论；预算占用保留到人工核对，不记零。",
+    }
 
 
 @router.get("/projects/{project_id}/stream")
@@ -790,6 +986,7 @@ async def decide(approval_id: str, body: DecideIn, db: Session = Depends(get_db)
     a.decided_at = now()
     p = db.get(Project, a.project_id)
     if p and body.approved:
+        _can_run(p)
         p.status = "running"
         if a.task_id:
             t = db.get(Task, a.task_id)

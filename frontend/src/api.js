@@ -22,7 +22,19 @@ export const api = {
   resume: (id) => req(`/projects/${id}/resume`, { method: "POST" }),
   stop: (id) => req(`/projects/${id}/stop`, { method: "POST" }),
   unlock: (id) => req(`/projects/${id}/unlock`, { method: "POST" }),
-  say: (id, content) => req(`/projects/${id}/say`, { method: "POST", body: JSON.stringify({ content }) }),
+  say: (id, content, clientMessageId = "", quoteOf = "", supersede = false) =>
+    req(`/projects/${id}/say`, {
+      method: "POST",
+      body: JSON.stringify({
+        content, client_message_id: clientMessageId, quote_of: quoteOf, supersede,
+      }),
+    }),
+  deliveries: (id, state = "") => req(`/projects/${id}/deliveries${state ? `?state=${state}` : ""}`),
+  requeueDelivery: (id, did) =>
+    req(`/projects/${id}/deliveries/${did}/requeue`, { method: "POST" }),
+  calls: (id, state = "") => req(`/projects/${id}/calls${state ? `?state=${state}` : ""}`),
+  call: (cid) => req(`/calls/${cid}`),
+  budget: (id) => req(`/projects/${id}/budget`),
   files: (id) => req(`/projects/${id}/files`),
   file: (id, path) => req(`/projects/${id}/file?path=${encodeURIComponent(path)}`),
   toolcalls: (id) => req(`/projects/${id}/toolcalls`),
@@ -34,6 +46,10 @@ export const api = {
     req(`/projects/${id}/team/preview${kind ? "?kind=" + kind : ""}`, { method: "POST" }),
   addAgent: (id, b) => req(`/projects/${id}/agents`, { method: "POST", body: JSON.stringify(b) }),
   removeAgent: (id, aid) => req(`/projects/${id}/agents/${aid}`, { method: "DELETE" }),
+  setCapability: (id, aid, level, reason = "") =>
+    req(`/projects/${id}/agents/${aid}/capability`, {
+      method: "POST", body: JSON.stringify({ level, reason }),
+    }),
   // v0.6 交付中心
   delivery: (id) => req(`/projects/${id}/delivery`),
   deliveryDoc: (id) => req(`/projects/${id}/delivery/preview`),

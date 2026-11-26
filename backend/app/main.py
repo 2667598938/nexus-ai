@@ -15,6 +15,7 @@ from .api import router
 from .config import APP_VERSION
 from .db import Provider, SessionLocal, init_db
 from .engine import recover_on_boot
+from .security import ApiAuthMiddleware
 
 
 def bootstrap_mock_provider() -> None:
@@ -62,6 +63,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="NEXUS AI", version=APP_VERSION, lifespan=lifespan)
+app.add_middleware(ApiAuthMiddleware)
 app.add_middleware(
     CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_methods=["*"], allow_headers=["*"],

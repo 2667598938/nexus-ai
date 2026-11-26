@@ -11,3 +11,5 @@ from pathlib import Path
 _TMP = Path(tempfile.mkdtemp(prefix="nexus-test-"))
 os.environ["NEXUS_DATA_DIR"] = str(_TMP / "data")
 os.environ["NEXUS_WORKSPACE_DIR"] = str(_TMP / "workspace")
+# 单测直接调接口，关闭本地令牌；鉴权本身由 test_api_say / test_security 单独打开验证
+os.environ["NEXUS_AUTH"] = "off"

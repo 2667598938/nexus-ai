@@ -21,6 +21,9 @@ const providers = ref([]);
 const pid = ref("");
 const detail = ref(null);
 const messages = ref([]);
+const deliveries = ref([]);
+const budget = ref(null);
+const guard = ref("go");
 const view = ref("meeting");
 const busy = ref(false);
 const error = ref("");
@@ -32,7 +35,10 @@ const agents = computed(() => detail.value?.agents || []);
 const tasks = computed(() => (detail.value?.tasks || []).slice().sort(byPriority));
 const approvals = computed(() => detail.value?.approvals || []);
 const running = computed(() => project.value?.status === "running");
-const canStart = computed(() => project.value && ["draft", "paused", "blocked"].includes(project.value.status) && !project.value.emergency_stop);
+// P2 项目：只做真实协作通信，不跑旧任务流水线
+const chatMode = computed(() => project.value?.mode === "chat");
+const legacy = computed(() => !!project.value?.legacy_pipeline);
+const canStart = computed(() => !chatMode.value && !legacy.value && project.value && ["draft", "paused", "blocked"].includes(project.value.status) && !project.value.emergency_stop);
 const spentPct = computed(() => {
   const p = project.value;
   if (!p || !p.budget_usd) return 0;
@@ -62,10 +68,22 @@ async function refreshAll() {
 async function select(id) {
   pid.value = id;
   if (es.value) { es.value.close(); es.value = null; }
+  guard.value = "go";
   const d = await api.detail(id);
   detail.value = d;
   messages.value = (d.messages || []).slice();
+  await refreshChatState();
   connect(id);
+}
+
+async function refreshChatState() {
+  if (!pid.value) return;
+  try {
+    const r = await api.deliveries(pid.value);
+    deliveries.value = r.deliveries || [];
+  } catch (e) { /* 台账失败不影响聊天 */ }
+  try { budget.value = await api.budget(pid.value); }
+  catch (e) { /* 老项目可能没有调用表数据 */ }
 }
 
 function connect(id) {
@@ -77,6 +95,7 @@ function connect(id) {
       const d = await api.detail(id);
       detail.value = d;
       messages.value = mergeMessages(messages.value, d.messages);
+      await refreshChatState();
     } catch (e) { /* 拉取失败就等下一次事件 */ }
   };
   conn.onmessage = (ev) => {
@@ -96,9 +115,24 @@ function handle(e) {
       id: e.id, sender_name: e.agent, msg_type: e.msg_type, content: e.content,
       model: e.model, cost_usd: e.cost || 0, tokens: e.tokens || 0,
       created_at: new Date().toISOString(),
+      sender_type: e.agent === "你" ? "user" : "agent",
       sender_agent_id: agentKeyToId(e.agent),
+      addressee_ids: e.addressees || [],
+      meta: e.delivery_id ? { delivery_id: e.delivery_id } : {},
     });
+    if (e.cost || e.tokens) refreshChatState();
     if (view.value === "meeting") scrollBottom();
+  } else if (e.type === "chat:blocked") {
+    guard.value = e.reason || "stopped";
+    error.value = `交流被拒绝：${e.detail || e.reason}`;
+  } else if (e.type === "chat:paused") {
+    guard.value = "budget";
+    error.value = e.detail || "预算不足，已停止新的付费调用";
+    refreshChatState();
+  } else if (e.type === "chat:error") {
+    error.value = `模型调用异常：${e.detail || ""}`;
+  } else if (e.type === "agent:start") {
+    activity.value = `${e.agent || ""} 正在调用 ${e.provider || ""} ${e.model || ""}`.trim();
   } else if (e.type === "task:update") {
     const t = tasks.value.find((x) => x.id === e.id);
     if (t) t.status = e.status;
@@ -124,8 +158,6 @@ function handle(e) {
     activity.value = "";
   } else if (e.type === "dag:update") {
     if (view.value === "dag" && pid.value) api.detail(pid.value).then((d) => { detail.value = d; });
-  } else if (e.type === "agent:start") {
-    activity.value = `${e.provider || ""} ${e.model || ""} 响应中`;
   } else if (e.type === "task:failed" || e.type === "task:error") {
     activity.value = "";
   }
@@ -139,7 +171,8 @@ function mergeMessages(local, remote) {
 }
 
 function agentKeyToId(name) {
-  const a = agents.value.find((x) => x.name === name);
+  const a = agents.value.find((x) =>
+    x.display_name === name || x.role === name || x.key === name || x.name === name);
   return a ? a.id : "user";
 }
 
@@ -173,15 +206,41 @@ async function act(kind) {
   }
 }
 
-async function say(text) {
-  if (!pid.value || !text.trim()) return;
+async function say(payload) {
+  if (!pid.value) return;
+  const content = typeof payload === "string" ? payload : (payload.content || "");
+  if (!content.trim()) return;
+  const cid = (payload && payload.clientMessageId) || "";
+  const quoteOf = (payload && payload.quoteOf) || "";
+  const supersede = !!(payload && payload.supersede);
   try {
-    await api.say(pid.value, text.trim());
-    messages.value.push({
-      id: "local-" + Date.now(), sender_name: "你", msg_type: "status_update",
-      content: text.trim(), sender_agent_id: "user", created_at: new Date().toISOString(),
-    });
+    const r = await api.say(pid.value, content.trim(), cid, quoteOf, supersede);
+    if (r.guard && r.guard !== "go") guard.value = r.guard;
+    if (r.id && !messages.value.some((m) => m.id === r.id)) {
+      messages.value.push({
+        id: r.id, sender_name: "你", msg_type: "decision",
+        content: content.trim(), sender_agent_id: "user", sender_type: "user",
+        addressee_ids: r.addressees || [], quote_of: quoteOf,
+        created_at: new Date().toISOString(),
+      });
+    }
+    if (r.dup) error.value = "这是重复提交，已返回原消息，未再次调用模型";
+    if (supersede && quoteOf) {
+      const old = messages.value.find((m) => m.id === quoteOf);
+      if (old) old.state = "superseded";
+    }
+    await refreshChatState();
     scrollBottom();
+  } catch (e) {
+    error.value = String(e.message || e);
+  }
+}
+
+async function requeueDelivery(id) {
+  if (!pid.value) return;
+  try {
+    await api.requeueDelivery(pid.value, id);
+    await refreshChatState();
   } catch (e) {
     error.value = String(e.message || e);
   }
@@ -227,6 +286,15 @@ async function retryTask(taskId) {
   } finally {
     busy.value = false;
   }
+}
+
+async function reloadDetail() {
+  if (!pid.value) return;
+  try {
+    const d = await api.detail(pid.value);
+    detail.value = d;
+    messages.value = mergeMessages(messages.value, d.messages);
+  } catch (e) { error.value = String(e.message || e); }
 }
 
 async function saveTeam(assignments) {  if (!pid.value) return;
@@ -286,14 +354,16 @@ onUnmounted(() => { if (es.value) es.value.close(); });
       预算 <b>${{ (project.spent_usd || 0).toFixed(4) }}</b> / ${{ usd(project.budget_usd) }}
       <span style="color:var(--faint)">{{ spentPct }}%</span>
     </div>
+    <span v-if="project && chatMode" class="mode-chip">P2 · 真实协作通信</span>
+    <span v-if="project && legacy" class="mode-chip read">旧项目 · 只读</span>
     <span v-if="project" class="status-pill" :class="project.status">
-      <span class="dot"></span>{{ PROJECT_STATUS[project.status] || project.status }}
+      <span class="dot"></span>{{ chatMode ? (project.emergency_stop ? "已急停" : "协作中") : (PROJECT_STATUS[project.status] || project.status) }}
     </span>
 
     <button v-if="canStart" class="primary" :disabled="busy" @click="act(project.status === 'paused' ? 'resume' : 'start')">
       {{ project.status === 'draft' ? '启动' : '继续' }}
     </button>
-    <button v-if="project && project.status === 'running'" :disabled="busy" @click="act('pause')">暂停</button>
+    <button v-if="project && project.status === 'running' && !chatMode" :disabled="busy" @click="act('pause')">暂停</button>
     <button v-if="project && project.emergency_stop" :disabled="busy" @click="act('unlock')">解除急停</button>
     <button v-if="project && ['draft','running','paused','blocked'].includes(project.status)"
             class="danger" :disabled="busy || project.emergency_stop" @click="act('stop')">停止全部</button>
@@ -306,17 +376,21 @@ onUnmounted(() => { if (es.value) es.value.close(); });
     <div class="main">
       <div class="tabs">
         <button :class="{ on: view === 'meeting' }" @click="view = 'meeting'">协作会议室</button>
-        <button :class="{ on: view === 'board' }" @click="view = 'board'">任务看板</button>
-        <button :class="{ on: view === 'dag' }" @click="view = 'dag'">依赖图</button>
-        <button :class="{ on: view === 'evidence' }" @click="view = 'evidence'">文件与证据</button>
-        <button :class="{ on: view === 'diff' }" @click="view = 'diff'">返工差异</button>
-        <button :class="{ on: view === 'traces' }" @click="view = 'traces'">调用瀑布</button>
-        <button :class="{ on: view === 'costs' }" @click="view = 'costs'">调用明细</button>
+        <template v-if="!chatMode">
+          <button :class="{ on: view === 'board' }" @click="view = 'board'">任务看板</button>
+          <button :class="{ on: view === 'dag' }" @click="view = 'dag'">依赖图</button>
+          <button :class="{ on: view === 'evidence' }" @click="view = 'evidence'">文件与证据</button>
+          <button :class="{ on: view === 'diff' }" @click="view = 'diff'">返工差异</button>
+          <button :class="{ on: view === 'traces' }" @click="view = 'traces'">调用瀑布</button>
+          <button :class="{ on: view === 'costs' }" @click="view = 'costs'">调用明细</button>
+        </template>
         <div class="line"></div>
         <button :class="{ on: view === 'providers' }" @click="view = 'providers'">模型接入</button>
         <button :class="{ on: view === 'team' }" @click="view = 'team'">团队配置</button>
-        <button :class="{ on: view === 'delivery' }" @click="view = 'delivery'">交付中心</button>
-        <span class="tab-meta">{{ tasks.length }} 任务 · {{ messages.length }} 条记录</span>
+        <button v-if="!chatMode" :class="{ on: view === 'delivery' }" @click="view = 'delivery'">交付中心</button>
+        <span class="tab-meta">
+          {{ chatMode ? messages.length + " 条消息 · " + deliveries.filter(d => d.state === 'pending').length + " 条待处理投递" : tasks.length + " 任务 · " + messages.length + " 条记录" }}
+        </span>
         <button class="cmdk-hint" @click="openPalette">Ctrl+K</button>
       </div>
 
@@ -326,7 +400,8 @@ onUnmounted(() => { if (es.value) es.value.close(); });
       </div>
 
       <Meeting v-if="view === 'meeting'" :messages="messages" :agents="agents"
-               :status="project.status" :running="running" @say="say" />
+               :status="project.status" :running="running && !chatMode" :deliveries="deliveries"
+               :legacy="legacy" :mode="project.mode" :guard="guard" @say="say" />
       <Board v-if="view === 'board'" :tasks="tasks" :agents="agents" @retry="retryTask" />
       <DagView v-if="view === 'dag'" :pid="pid" :tasks="detail.tasks || []" />
       <Evidence v-if="view === 'evidence'" :pid="pid" />
@@ -336,11 +411,12 @@ onUnmounted(() => { if (es.value) es.value.close(); });
       <Providers v-if="view === 'providers'" :providers="providers" @refresh="loadProviders" />
       <Delivery v-if="view === 'delivery'" :pid="pid" :agents="agents" :tasks="tasks" @goto="view = $event.view" />
       <Team v-if="view === 'team'" :project="project" :agents="agents" :providers="providers"
-            :busy="busy" @save="saveTeam" />
+            :busy="busy" @save="saveTeam" @changed="reloadDetail" />
     </div>
 
     <RightPanel :project="project" :tasks="tasks" :approvals="approvals" :agents="agents" :busy="busy"
-                @act="act" @decide="decide" />
+                :deliveries="deliveries" :budget="budget" :messages="messages"
+                @act="act" @decide="decide" @requeue="requeueDelivery" />
 
     <CommandPalette :projects="projects" :tasks="tasks" :agents="agents" :has-project="!!project"
                     @view="view = $event" @project="select" @action="act" />
@@ -348,11 +424,11 @@ onUnmounted(() => { if (es.value) es.value.close(); });
 
   <div v-else class="login-wrap">
     <div class="login-box">
-      <div class="eyebrow">NEXUS · 多智能体研发平台</div>
-      <h2>创建第一个项目</h2>
+      <div class="eyebrow">NEXUS · 多智能体协作工作空间</div>
+      <h2>创建第一个协作项目</h2>
       <p>
-        你给需求和预算，团队先开会、互相质疑，然后拆任务、写文件、跑测试、独立审查，不通过就打回返工。
-        全部过程落库可追溯。
+        你向主控提出目标，主控按需要点名其他成员；被点名的成员会真实调用模型作答，
+        并可以继续点名别人。每条发言、每次调用与费用都落库可追溯。
       </p>
       <label>项目名称</label>
       <input v-model="form.name" placeholder="例如：待办事项应用" />

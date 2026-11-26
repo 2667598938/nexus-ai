@@ -8,8 +8,27 @@ const props = defineProps({
   approvals: { type: Array, default: () => [] },
   agents: { type: Array, default: () => [] },
   busy: { type: Boolean, default: false },
+  deliveries: { type: Array, default: () => [] },
+  budget: { type: Object, default: null },
+  messages: { type: Array, default: () => [] },
 });
-const emit = defineEmits(["act", "decide"]);
+const emit = defineEmits(["act", "decide", "requeue"]);
+
+const chatMode = computed(() => props.project && props.project.mode === "chat");
+const pendingDels = computed(() => props.deliveries.filter((d) => d.state === "pending"));
+const answeredDels = computed(() => props.deliveries.filter((d) => d.state === "answered"));
+const failedDels = computed(() => props.deliveries.filter((d) => ["declined", "expired"].includes(d.state)));
+const recentDels = computed(() => {
+  const order = { pending: 0, seen: 1, expired: 2, declined: 3, answered: 4 };
+  return props.deliveries.slice().sort((a, b) => (order[a.state] ?? 9) - (order[b.state] ?? 9)).slice(0, 6);
+});
+const unknownCalls = computed(() => (props.budget ? props.budget.unknown_calls || 0 : 0));
+const remaining = computed(() => {
+  if (props.budget) return props.budget.remaining_usd;
+  const p = props.project;
+  return Math.max(0, (p.budget_usd || 0) - (p.spent_usd || 0) - (p.reserved_usd || 0));
+});
+const DEL_LABEL = { pending: "待处理", seen: "处理中", answered: "已回复", declined: "已拒绝", expired: "已结束" };
 
 const done = computed(() => props.tasks.filter((t) => t.status === "COMPLETED").length);
 const total = computed(() => props.tasks.length);
@@ -29,10 +48,34 @@ const pendingApprovals = computed(() => props.approvals.filter((a) => a.status =
 <template>
   <aside class="right">
     <div class="panel-h">
-      <h3>执行状态</h3>
-      <span class="x">{{ PROJECT_STATUS[project.status] || project.status }}</span>
+      <h3>{{ chatMode ? "协作状态" : "执行状态" }}</h3>
+      <span class="x">{{ chatMode ? (project.emergency_stop ? "已急停" : "协作中") : (PROJECT_STATUS[project.status] || project.status) }}</span>
     </div>
 
+    <template v-if="chatMode">
+      <div class="sect">
+        <div class="sh"><span>本群消息</span><span class="x">{{ messages.length }}</span></div>
+        <div class="kv"><span>成员发言</span><b>{{ messages.filter(m => m.sender_type === 'agent').length }}</b></div>
+        <div class="kv" style="margin-top:3px"><span>你的发言</span><b>{{ messages.filter(m => m.sender_type === 'user').length }}</b></div>
+        <div class="kv" style="margin-top:3px"><span>已回复投递</span><b>{{ answeredDels.length }}</b></div>
+      </div>
+
+      <div class="sect">
+        <div class="sh"><span>投递状态</span><span class="x">{{ pendingDels.length }} 待处理</span></div>
+        <div v-if="recentDels.length">
+          <div v-for="d in recentDels" :key="d.id" class="del-mini">
+            <span class="who">{{ d.recipient_name || d.recipient_id }}</span>
+            <span class="st" :class="'st-' + d.state">{{ DEL_LABEL[d.state] || d.state }}</span>
+            <span class="why">{{ (d.reasons || []).join("·") }}<em v-if="d.decline_reason"> · {{ d.decline_reason }}</em></span>
+            <button v-if="['declined','expired'].includes(d.state)" class="ghost sm retry"
+                    @click="$emit('requeue', d.id)" title="原地重投，不新增记录">重投</button>
+          </div>
+        </div>
+        <div v-else class="faint" style="padding:1px 0">还没有投递记录</div>
+      </div>
+    </template>
+
+    <template v-else>
     <div class="sect">
       <div class="sh"><span>已验收</span><span class="x">{{ pct }}%</span></div>
       <div style="display:flex;align-items:baseline;gap:5px">
@@ -56,6 +99,7 @@ const pendingApprovals = computed(() => props.approvals.filter((a) => a.status =
       </div>
       <div v-else class="faint" style="padding:1px 0">没有正在执行的任务</div>
     </div>
+    </template>
 
     <div class="sect">
       <div class="sh"><span>模型调用预算</span><span class="x">USD</span></div>
@@ -70,8 +114,12 @@ const pendingApprovals = computed(() => props.approvals.filter((a) => a.status =
       <div class="kv" style="margin-top:2px">
         <span>剩余</span>
         <b :style="{ color: budgetPct >= 90 ? 'var(--err)' : 'var(--text)' }">
-          ${{ Math.max(0, (project.budget_usd || 0) - (project.spent_usd || 0)).toFixed(4) }}
+          ${{ Number(remaining || 0).toFixed(4) }}
         </b>
+      </div>
+      <div v-if="unknownCalls" class="kv" style="margin-top:2px;color:var(--warn)">
+        <span>结果未知占额</span>
+        <b>{{ unknownCalls }} 次 · ${{ Number((budget && budget.unknown_reserved_usd) || 0).toFixed(4) }}</b>
       </div>
     </div>
 
@@ -88,7 +136,12 @@ const pendingApprovals = computed(() => props.approvals.filter((a) => a.status =
     </div>
 
     <div class="foot-note">
-      所有模型调用、文件写入与命令执行都落库审计。验收以测试退出码与独立审查结论为准，不采信智能体自述。
+      <template v-if="chatMode">
+        每条发言、投递与模型调用都落库。结果未知的调用按可能已计费处理，不会直接记为零。
+      </template>
+      <template v-else>
+        所有模型调用、文件写入与命令执行都落库审计。验收以测试退出码与独立审查结论为准，不采信智能体自述。
+      </template>
     </div>
   </aside>
 </template>
